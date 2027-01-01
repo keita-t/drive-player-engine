@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    clock::{Gap, HeardClock},
+    clock::{Gaps, HeardClock},
     tape::{Claim, TapeReader},
     time::frames_to_duration,
 };
@@ -110,8 +110,8 @@ pub struct SoundSource {
     clock: Arc<HeardClock>,
     /// Frames of silence given out since the last sound.
     silence: u64,
-    /// An interruption the clock has not been told of.
-    gap: Option<Gap>,
+    /// The interruptions so far, for the clock.
+    gaps: Gaps,
     volume: Arc<Volume>,
     /// The volume the last frame was played at.
     applied: f32,
@@ -127,7 +127,7 @@ impl SoundSource {
         alarm: OutputAlarm,
     ) -> Self {
         let applied = volume.get();
-        Self { spec, reader, clock, silence: 0, gap: None, volume, applied, alarm }
+        Self { spec, reader, clock, silence: 0, gaps: Gaps::default(), volume, applied, alarm }
     }
 
     /// What the sound is like.
@@ -159,12 +159,10 @@ impl SoundSource {
             let silence = frames_to_duration(self.silence, self.spec.sample_rate);
             at = heard_at.checked_sub(silence).unwrap_or(heard_at);
         } else if self.silence > 0 {
-            self.gap = Some(Gap { frame: claim.from, length: self.silence });
+            self.gaps.add(claim.from, self.silence);
             self.silence = 0;
         }
-        if self.clock.record(claim.from, at, self.gap) {
-            self.gap = None;
-        }
+        self.clock.record(claim.from, at, &self.gaps);
         self.silence += (asked - claim.frames) as u64;
     }
 
@@ -190,7 +188,8 @@ impl SoundSource {
 
 /// Tells the engine that a stream stopped working on its own: the device was unplugged, or reset.
 ///
-/// The engine opens a new stream, and goes on from the last sound that was heard. Not for the real-time callback.
+/// The engine opens a new stream, and goes on from the last sound that was heard by the time the alarm was raised. So it is
+/// to be raised as soon as the loss is known. Not for the real-time callback.
 #[derive(Clone)]
 pub struct OutputAlarm(Arc<dyn Fn() + Send + Sync>);
 
@@ -202,5 +201,41 @@ impl OutputAlarm {
     /// The stream this alarm came from plays nothing any more.
     pub fn stream_lost(&self) {
         (self.0)();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tape::tape;
+
+    /// However often the sound breaks off within what the output takes ahead of time, each part of it is heard when it is.
+    #[test]
+    fn the_clock_knows_every_interruption_that_is_still_to_be_heard() {
+        const RATE: u32 = 1_000;
+        let spec = StreamSpec { sample_rate: RATE, channels: 1, latency: Duration::ZERO };
+        let (mut writer, reader, editor) = tape(1, 1_024);
+        let clock = Arc::new(HeardClock::new(RATE));
+        let mut sound =
+            SoundSource::new(spec, reader, clock.clone(), Arc::new(Volume::new(1.0)), OutputAlarm::new(|| {}));
+        writer.resume(editor.cut_unread());
+        editor.open();
+
+        // Of every 30 ms the first 20 - n are sound, all taken before the first is heard.
+        let start = Instant::now() + Duration::from_secs(1);
+        let (mut heard, mut frames) = (Vec::new(), 0);
+        for n in 0..10 {
+            let length = 20 - n;
+            writer.write(&vec![0.5; length]).unwrap();
+            sound.fill(&mut [0.0; 30], start + Duration::from_millis(30 * n as u64));
+            heard.extend((0..30).map(|at| frames + at.min(length as u64)));
+            frames += length as u64;
+        }
+        let all = frames;
+        for (at, frames) in heard.into_iter().enumerate() {
+            let hearing = clock.hearing(start + Duration::from_millis(at as u64)).unwrap();
+            // The line goes on behind the last sound. How much there is of that the tape knows.
+            assert_eq!(hearing.frames.min(all), frames, "after {at} ms");
+        }
     }
 }

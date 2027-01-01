@@ -389,8 +389,10 @@ impl Control {
         let clock = Arc::new(HeardClock::new(spec.sample_rate));
         let frames = duration_to_frames(self.buffer + spec.latency, spec.sample_rate) as usize;
         let (writer, reader, editor) = tape(usize::from(spec.channels), frames);
-        let shared = Arc::downgrade(&self.shared);
+        let (shared, heard) = (Arc::downgrade(&self.shared), clock.clone());
         let alarm = OutputAlarm::new(move || {
+            // At once, since it may take this thread a while to see to it, and time does not stand still until then.
+            heard.end(Instant::now());
             if let Some(shared) = shared.upgrade() {
                 // An older stream may say so as late as this, and is not to hide that the newer one did.
                 shared.lost_stream.fetch_max(number, Ordering::AcqRel);

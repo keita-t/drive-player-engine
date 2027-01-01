@@ -10,7 +10,7 @@ mod chaos;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
-    fmt, io,
+    fmt, io, mem,
     num::NonZeroU64,
     sync::{
         Arc, Mutex,
@@ -24,7 +24,7 @@ use crate::{
     engine::Config,
     media::{AudioReader, ByteOrigin, ByteSource, Item, Length, MediaError, MediaInfo, PcmBlock, Speaker},
     output::{OutputAlarm, OutputError, SoundSource, StreamSpec, Volume},
-    recorder::{Cue, Director, Orders, Recorder, Step, Voice, Written},
+    recorder::{Cue, Director, FIRST_MOMENTS, Orders, Recorder, Step, Voice, Written},
     session::{DeviceStep, Event, NotCurrent, Open, Phase, PlayingId, Session, Snapshot},
     tape::tape,
     time::duration_to_frames,
@@ -66,6 +66,8 @@ pub(crate) struct TestMedia {
     pub hole: Option<(u64, u64)>,
     /// Whoever reads on from this frame waits until the bytes are cancelled.
     pub stuck_at: Option<u64>,
+    /// The first time it is to go somewhere else it fails, and stays where it is.
+    pub stumbles: bool,
 }
 
 impl TestMedia {
@@ -79,6 +81,7 @@ impl TestMedia {
             stated: None,
             hole: None,
             stuck_at: None,
+            stumbles: false,
         }
     }
 
@@ -163,17 +166,17 @@ impl ByteSource for TestBytes {
 pub(crate) struct TestReader {
     media: TestMedia,
     bytes: Arc<dyn ByteSource>,
-    /// The bytes the recorder waits for.
+    playing: PlayingId,
     awaited: Awaited,
     info: MediaInfo,
     at: u64,
 }
 
-/// Bytes that somebody waits for in vain, until they are cancelled.
-type Awaited = Arc<Mutex<Option<Arc<dyn ByteSource>>>>;
+/// Which playings' bytes do not come any further. Whoever asks for more of them waits until they are cancelled.
+type Awaited = Arc<Mutex<Vec<(PlayingId, Arc<dyn ByteSource>)>>>;
 
 impl TestReader {
-    fn new(media: TestMedia, bytes: Arc<dyn ByteSource>, awaited: Awaited) -> Self {
+    fn new(media: TestMedia, bytes: Arc<dyn ByteSource>, playing: PlayingId, awaited: Awaited) -> Self {
         let info = MediaInfo {
             container: "test".into(),
             codec: "count".into(),
@@ -183,7 +186,7 @@ impl TestReader {
             bit_rate: None,
             length: media.stated.unwrap_or(Length::Exact(media.frames)),
         };
-        Self { media, bytes, awaited, info, at: 0 }
+        Self { media, bytes, playing, awaited, info, at: 0 }
     }
 }
 
@@ -193,6 +196,10 @@ impl AudioReader for TestReader {
     }
 
     fn seek(&mut self, frame: u64) -> Result<u64, MediaError> {
+        if mem::take(&mut self.media.stumbles) {
+            return Err(io::Error::other(TestError(HostsOwn)).into());
+        }
+        self.awaited.lock().unwrap().retain(|(_, bytes)| !Arc::ptr_eq(bytes, &self.bytes));
         self.at = frame.min(self.media.frames);
         Ok(self.at)
     }
@@ -215,8 +222,8 @@ impl AudioReader for TestReader {
             return Ok(false);
         }
         if end == stuck {
-            // These are the last frames there are, and the recorder is going to ask for more.
-            *self.awaited.lock().unwrap() = Some(self.bytes.clone());
+            // These are the last frames there are.
+            self.awaited.lock().unwrap().push((self.playing, self.bytes.clone()));
         }
         block.start = self.at;
         block.samples.clear();
@@ -282,6 +289,8 @@ pub(crate) struct Studio {
     sound: Option<(SoundSource, Arc<HeardClock>)>,
     device: VecDeque<f32>,
     pub running: bool,
+    /// The output broke, and nobody has seen to it yet: whoever would is busy with something else.
+    pub broken: bool,
     /// How much earlier than it is heard the output says that sound will be heard.
     pub early: Duration,
     /// The output cannot be opened.
@@ -290,6 +299,8 @@ pub(crate) struct Studio {
     pub stalled: bool,
     /// How many frames, about, the recorder gets done in a period, if not all that it wants.
     pub recorder_pace: Option<u64>,
+    /// How many of them it has not got done yet.
+    recorder_arrears: u64,
     /// Openings wait until this is unset.
     pub opening_stalled: bool,
     opening: Vec<Open>,
@@ -322,10 +333,12 @@ impl Studio {
             sound: None,
             device: VecDeque::new(),
             running: false,
+            broken: false,
             early: Duration::ZERO,
             no_output: false,
             stalled: false,
             recorder_pace: None,
+            recorder_arrears: 0,
             opening_stalled: false,
             opening: Vec::new(),
             awaited: Awaited::default(),
@@ -399,8 +412,19 @@ impl Studio {
         self.device.len()
     }
 
+    /// The output's device is gone, and [`unplug`](Self::unplug) comes only later.
+    pub fn break_output(&mut self) {
+        if let Some((_, clock)) = self.sound.take() {
+            clock.end(self.desk.now);
+        }
+        self.device.clear();
+        self.running = false;
+        self.broken = true;
+    }
+
     /// The output's device is gone.
     pub fn unplug(&mut self) {
+        self.broken = false;
         self.sound = None;
         self.device.clear();
         self.running = false;
@@ -411,6 +435,10 @@ impl Studio {
     pub fn settle(&mut self) {
         loop {
             self.session(Session::tick);
+            if self.broken {
+                self.record();
+                return;
+            }
             let running = self.running;
             let (opens, events, step, needs_output) = self.session(|session, now| {
                 let step = session.device_step(running, now);
@@ -434,7 +462,11 @@ impl Studio {
                 None => {}
             }
             if !self.opening_stalled {
-                for request in std::mem::take(&mut self.opening) {
+                let (waiting, done): (Vec<_>, _) = mem::take(&mut self.opening)
+                    .into_iter()
+                    .partition(|request| !self.unstuck && waits_for_bytes(request));
+                self.opening = waiting;
+                for request in done {
                     busy = true;
                     self.finish_opening(request);
                 }
@@ -475,10 +507,11 @@ impl Studio {
     }
 
     /// Whether the recorder waits for bytes that do not come.
-    fn is_stuck(&self) -> bool {
+    fn is_stuck(&mut self) -> bool {
         let mut awaited = self.awaited.lock().unwrap();
-        awaited.take_if(|bytes| self.unstuck || bytes.read_at(0, &mut []).is_err());
-        awaited.is_some()
+        awaited.retain(|(_, bytes)| !self.unstuck && bytes.read_at(0, &mut []).is_ok());
+        let wanted = self.recorder.is_about_to_read();
+        awaited.iter().any(|(playing, _)| Some(*playing) == wanted)
     }
 
     /// Lets the recorder work until it would sleep.
@@ -487,10 +520,8 @@ impl Studio {
         if self.stalled {
             return false;
         }
-        // A slow recorder writes a block whenever it is due one.
-        let allowed = self.recorder_pace.map(|pace| self.time().as_millis() as u64 / PERIOD.as_millis() as u64 * pace);
         loop {
-            if allowed.is_some_and(|allowed| self.recorder_steps as u64 / 2 * BLOCK > allowed) {
+            if self.recorder_pace.is_some() && self.recorder_arrears < BLOCK / 2 {
                 return busy;
             }
             if self.is_stuck() {
@@ -504,6 +535,8 @@ impl Studio {
                 Step::Worked => {
                     busy = true;
                     self.recorder_steps += 1;
+                    // It takes two steps to read a block and to write it.
+                    self.recorder_arrears = self.recorder_arrears.saturating_sub(BLOCK / 2);
                 }
                 Step::Full(_) | Step::Idle => return busy,
             }
@@ -528,6 +561,7 @@ impl Studio {
 
     /// Lets one period pass.
     pub fn pass(&mut self) {
+        self.recorder_arrears = (self.recorder_arrears + self.recorder_pace.unwrap_or(0)).min(BLOCK);
         self.settle();
         if self.running {
             let mut period = vec![0.0; PERIOD_FRAMES];
@@ -590,6 +624,14 @@ pub(crate) fn frames(number: u64, range: std::ops::Range<u64>) -> Vec<Heard> {
     range.map(|frame| Heard::Frame(number, frame)).collect()
 }
 
+/// Whether the bytes do not even come for the first moments, which belong to the opening.
+fn waits_for_bytes(request: &Open) -> bool {
+    let bytes = request.item.origin.source();
+    let media = MEDIA.with_borrow(|media| media[bytes.open().unwrap() as usize]);
+    let needed = duration_to_frames(request.item.start + FIRST_MOMENTS, media.rate);
+    request.cancel.watch(&bytes) && media.stuck_at.is_some_and(|stuck| stuck < needed)
+}
+
 fn open(request: &Open, awaited: Awaited) -> Result<Voice, MediaError> {
     let bytes = request.item.origin.source();
     if !request.cancel.watch(&bytes) {
@@ -600,5 +642,5 @@ fn open(request: &Open, awaited: Awaited) -> Result<Voice, MediaError> {
     if media.unopenable {
         return Err(MediaError::Unsupported("as asked for".into()));
     }
-    Voice::new(request.id, Box::new(TestReader::new(media, bytes, awaited)), request.item.start)
+    Voice::new(request.id, Box::new(TestReader::new(media, bytes, request.id, awaited)), request.item.start)
 }

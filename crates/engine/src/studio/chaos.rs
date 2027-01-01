@@ -37,7 +37,11 @@ impl Known {
 
     /// The first frame that cannot be heard any more.
     fn end(&self) -> u64 {
-        if self.media.unopenable { 0 } else { self.media.frames.min(self.media.broken_at.unwrap_or(u64::MAX)) }
+        // One that stumbles may fail anywhere.
+        if self.media.unopenable || self.media.stumbles {
+            return 0;
+        }
+        self.media.frames.min(self.media.broken_at.unwrap_or(u64::MAX))
     }
 }
 
@@ -74,24 +78,67 @@ impl Listener {
     }
 }
 
-/// Whatever happens, the position is what is heard. In four parts, which run side by side.
+/// Whatever happens, the position is what is heard. In parts, which run side by side.
 macro_rules! whatever_happens {
-    ($($name:ident: $seeds:expr;)*) => {$(
+    ($($name:ident: $rates:expr, $seeds:expr;)*) => {$(
         #[test]
         fn $name() {
-            $seeds.for_each(run);
+            $seeds.for_each(|seed| run(seed, $rates));
         }
     )*};
 }
 
+/// The rates the media are in. Only in that of the output their frames can be told apart when they are heard.
+const ONE_RATE: &[u32] = &[RATE];
+const MANY_RATES: &[u32] = &[RATE, 11_025, 11_025, 44_100, 48_000];
+
 whatever_happens! {
-    the_position_is_what_is_heard_1: 0..100;
-    the_position_is_what_is_heard_2: 100..200;
-    the_position_is_what_is_heard_3: 200..300;
-    the_position_is_what_is_heard_4: 300..400;
+    the_position_is_what_is_heard_1: ONE_RATE, 0..100;
+    the_position_is_what_is_heard_2: ONE_RATE, 100..200;
+    the_position_is_what_is_heard_3: ONE_RATE, 200..300;
+    the_position_is_what_is_heard_4: ONE_RATE, 300..400;
+    time_goes_on_at_any_rate_1: MANY_RATES, 0..60;
+    time_goes_on_at_any_rate_2: MANY_RATES, 60..120;
 }
 
-fn run(seed: u64) {
+/// **Someone who watches the position.** While it is said to advance it does, by as much as time does, and while something is
+/// said to be playing it does not stand still for long.
+#[derive(Default)]
+struct Watcher {
+    last: Option<Snapshot>,
+    /// For how many periods nothing has moved.
+    still: usize,
+}
+
+impl Watcher {
+    fn watch(&mut self, studio: &mut Studio, about: &str) {
+        let now = studio.snapshot();
+        let last = self.last.replace(now.clone()).filter(|last| last.playing == now.playing);
+        if last.is_none() {
+            self.still = 0;
+        }
+        if let Some(last) = last {
+            let is_unbroken = !studio.heard[studio.heard.len() - PERIOD_FRAMES..].contains(&Heard::Silence);
+            if last.advancing && now.advancing && is_unbroken {
+                assert_eq!(now.position - last.position, PERIOD, "{about}: it does not advance");
+            }
+            let moves = now.advancing || now.position != last.position || now.phase != last.phase;
+            self.still = if moves { 0 } else { self.still + 1 };
+        }
+        let patience = studio.latency_frames / PERIOD_FRAMES + 2;
+        let is_playing = now.phase == Phase::Ready && now.play_requested;
+        assert!(
+            !is_playing || studio.stalled || studio.broken || self.still <= patience,
+            "{about}: {now:?} stands still"
+        );
+        if !is_playing || studio.stalled || studio.broken {
+            self.still = 0;
+        }
+    }
+}
+
+fn run(seed: u64, rates: &[u32]) {
+    let can_tell = rates == ONE_RATE;
     let mut dice = Dice(seed);
     let mut studio = Studio::with_latency(Duration::from_millis(dice.roll(25) * 10));
     let mut known: Vec<Known> = Vec::new();
@@ -102,6 +149,8 @@ fn run(seed: u64) {
         number = number % MEDIA_NUMBERS + 1;
         let frames = [0, 1, 50, 800, 5_000, 10_000, 33_000, 83_000][dice.roll(8) as usize];
         let mut media = TestMedia::new(number, frames);
+        media.rate = rates[dice.roll(rates.len() as u64) as usize];
+        media.stumbles = dice.roll(10) == 0;
         if dice.roll(10) == 0 {
             media.broken_at = Some(dice.roll(frames + 1));
         }
@@ -119,7 +168,7 @@ fn run(seed: u64) {
         }
         // What a length that is not the real one makes of a start is another matter.
         let start = if media.stated.is_none() && dice.roll(6) == 0 { dice.roll(frames + 100) } else { 0 };
-        let item = media.item().starting_at(Duration::from_secs(start) / RATE);
+        let item = media.item().starting_at(Duration::from_secs(start) / media.rate);
         (item, media, if start < frames { start } else { 0 })
     };
 
@@ -127,7 +176,7 @@ fn run(seed: u64) {
     let id = studio.load(first, true);
     known.push(Known { id, media, start });
     let mut next: Option<PlayingId> = None;
-    let mut listener = Listener::default();
+    let (mut listener, mut watcher) = (Listener::default(), Watcher::default());
 
     for _ in 0..40 {
         let playing = studio.snapshot().playing;
@@ -177,9 +226,13 @@ fn run(seed: u64) {
             }
             8 => studio.pause(),
             9 | 10 => studio.play(),
-            _ => match dice.roll(4) {
+            _ => match dice.roll(6) {
                 0 => {
                     let before = studio.snapshot().position;
+                    if dice.roll(2) == 0 {
+                        studio.break_output();
+                        studio.pass_time(PERIOD * dice.roll(30) as u32);
+                    }
                     studio.unplug();
                     assert_eq!(studio.snapshot().position, before, "seed {seed}: the output is lost");
                     if dice.roll(2) == 0 && studio.desk.session.borrow().needs_output() {
@@ -188,6 +241,9 @@ fn run(seed: u64) {
                 }
                 1 => studio.stalled = !studio.stalled,
                 2 => studio.opening_stalled = !studio.opening_stalled,
+                // Too slow more often than not, so that the sound comes in bits.
+                3 => studio.recorder_pace = Some(10 + dice.roll(120)),
+                4 => studio.recorder_pace = None,
                 _ => {
                     studio.stop();
                     listener.next = None;
@@ -198,10 +254,15 @@ fn run(seed: u64) {
         if dice.roll(2) == 0 && !studio.stalled {
             studio.finish_record_steps(1);
         }
+        watcher.last = None;
         for _ in 0..dice.roll(120) {
             studio.pass();
-            check_position(&mut studio, &known, &revoked, seed);
-            listener.listen(&studio.heard, &known, &format!("seed {seed} at {:?}", studio.time()));
+            let about = format!("seed {seed} at {:?}", studio.time());
+            watcher.watch(&mut studio, &about);
+            if can_tell {
+                check_position(&mut studio, &known, &revoked, seed);
+                listener.listen(&studio.heard, &known, &about);
+            }
         }
     }
 
@@ -209,8 +270,12 @@ fn run(seed: u64) {
     studio.stalled = false;
     studio.opening_stalled = false;
     studio.unstuck = true;
+    studio.recorder_pace = None;
     studio.play();
     studio.pass_until(|studio| matches!(studio.phase(), Phase::Idle | Phase::Ended | Phase::Failed));
+    if !can_tell {
+        return;
+    }
     listener.listen(&studio.heard, &known, &format!("seed {seed} at the end"));
     if let Some((playing, next)) = listener.next {
         assert!(next >= playing.end(), "seed {seed}: frame {next} of {playing:?} was never heard");

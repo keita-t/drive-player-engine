@@ -165,7 +165,8 @@ pub struct Snapshot {
     /// The position in the media that was heard at that moment. After a seek it is the target until sound comes from
     /// there.
     pub position: Duration,
-    /// Whether the position moves on from here with real time. While it does, a host that draws it need not ask again.
+    /// Whether the position moves on from here with real time: sound of the current playing is being heard right now, and not
+    /// only about to be. While it does, a host that draws it need not ask again.
     pub advancing: bool,
     /// The position up to which the sound is ready to be heard, whatever happens to the bytes.
     pub buffered: Duration,
@@ -228,7 +229,8 @@ enum Stage {
     Recording,
 }
 
-/// Where the sound of a playing ends on the tape.
+/// Where the sound of a playing ends on the tape. The recorder may still have the last of it to write, for which it needs no
+/// more bytes.
 struct End {
     seam: u64,
     until: u64,
@@ -473,9 +475,11 @@ impl Session {
             self.deck.as_ref().map_or(current.entry, |deck| current.position(frame(deck), deck.spec.sample_rate))
         };
         let advancing = self.sounding
-            && self.deck.as_ref().zip(current).is_some_and(|(deck, current)| {
-                deck.clock.is_running() && current.from.is_some_and(|from| deck.head.heard() >= from)
-            });
+            && self
+                .deck
+                .as_ref()
+                .zip(current)
+                .is_some_and(|(deck, current)| current.from.is_some_and(|from| deck.head.is_sounding_from(from)));
         let position = at(|deck| deck.head.heard());
         Snapshot {
             taken_at: now,
@@ -696,8 +700,8 @@ impl Session {
         }
         let (deck, current) = self.deck.as_ref().zip(self.current.as_ref())?;
         let started = current.from.filter(|_| !current.started).map(|from| from + 1);
-        // Without an end the tape may run dry, unless more is written until then.
-        let over = current.end.as_ref().map_or_else(|| deck.tape.written(), |end| end.until);
+        // Before the end the tape may run dry, unless more is written until then.
+        let over = current.end.as_ref().map_or(u64::MAX, |end| end.until).min(deck.tape.written());
         let due = self.preparation_time().map(|position| {
             current.from.unwrap_or(0)
                 + duration_to_frames(position.saturating_sub(current.entry), deck.spec.sample_rate)
@@ -748,10 +752,11 @@ impl Session {
         let Some(from) = current.from else { return false };
         match self.phase {
             Phase::Buffering => {
-                let ready = deck.tape.written().saturating_sub(deck.tape.claimed().max(from));
+                let written = deck.tape.written();
+                let ready = written.saturating_sub(deck.tape.claimed().max(from));
                 // What the output takes as it starts is gone at once, and the rest has to last until more is written.
                 let enough = duration_to_frames(deck.spec.latency + self.enough, deck.spec.sample_rate);
-                if current.end.is_some() || ready >= enough {
+                if ready >= enough || current.end.as_ref().is_some_and(|end| written >= end.until) {
                     self.phase = Phase::Ready;
                     return true;
                 }
@@ -769,7 +774,7 @@ impl Session {
                         }
                         return true;
                     }
-                    None if heard >= deck.tape.written() => {
+                    _ if heard >= deck.tape.written() => {
                         // It ran dry. To go on with every bit that arrives would make it stutter.
                         deck.tape.close();
                         deck.open = false;

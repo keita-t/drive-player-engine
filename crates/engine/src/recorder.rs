@@ -5,9 +5,13 @@
 //! follow the current item on the tape. So at the end of every item the recorder keeps a *seam*: the state of the
 //! conversion just before anything that follows had a part in it. Whatever comes to follow the item, and however often
 //! that changes, is written from there.
+//!
+//! At another rate the last frames of an item depend on the first ones of what follows it, and bytes may be a long time
+//! coming. So a [`Voice`] brings its first moments along. Two items are joined without waiting for anything.
 
 use std::{
     collections::VecDeque,
+    mem,
     sync::{Condvar, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -22,6 +26,10 @@ use crate::{
     time::{duration_to_frames, frames_to_duration},
 };
 
+/// How much of its sound a voice has read before it is anyone's turn. The conversion looks ahead by 36 frames of the lower of
+/// the two rates, which is less than this for any rate there is.
+pub(crate) const FIRST_MOMENTS: Duration = Duration::from_millis(10);
+
 /// Silence in place of missing frames is written in runs of this many.
 const SILENCE: u64 = 4_096;
 
@@ -31,8 +39,11 @@ pub(crate) struct Voice {
     reader: Box<dyn AudioReader>,
     /// The frame of the media its sound on the tape begins with.
     start: u64,
-    /// The frame the reader is at.
+    /// The next frame to be read.
     at: u64,
+    /// What was read ahead of that, and how it went on after it, unless that is still to be seen.
+    first: VecDeque<PcmBlock>,
+    then: Option<Result<bool, MediaError>>,
 }
 
 impl Voice {
@@ -48,7 +59,44 @@ impl Voice {
                 start = reader.seek(0)?;
             }
         }
-        Ok(Self { id, reader, start, at: start })
+        let mut voice = Self { id, reader, start, at: start, first: VecDeque::new(), then: None };
+        voice.read_first_moments();
+        Ok(voice)
+    }
+
+    /// Nothing that goes wrong here matters before the sound comes to that place.
+    fn read_first_moments(&mut self) {
+        let channels = self.info().speakers.len();
+        let enough = self.start + duration_to_frames(FIRST_MOMENTS, self.info().sample_rate);
+        let mut read_to = self.start;
+        while read_to < enough && self.then.is_none() {
+            let mut block = PcmBlock::default();
+            match self.reader.read(&mut block) {
+                Ok(true) => {
+                    read_to = block.start + (block.samples.len() / channels) as u64;
+                    self.first.push_back(block);
+                }
+                end => self.then = Some(end),
+            }
+        }
+    }
+
+    /// As [`AudioReader::read`].
+    fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
+        if let Some(first) = self.first.pop_front() {
+            *block = first;
+            return Ok(true);
+        }
+        self.then.take().unwrap_or_else(|| self.reader.read(block))
+    }
+
+    /// Goes to its start, or to the end of the media if that comes before it, and then that is how long it is.
+    fn rewind(&mut self) -> Result<(), MediaError> {
+        self.first.clear();
+        self.then = None;
+        self.start = self.reader.seek(self.start)?;
+        self.at = self.start;
+        Ok(())
     }
 
     pub fn info(&self) -> &MediaInfo {
@@ -214,8 +262,9 @@ struct Part {
     seam: Option<Seam>,
     /// The block that was read is still to be written, after the silence before it.
     held: bool,
-    /// What went wrong before it could be read.
-    failure: Option<MediaError>,
+    /// The voice has to be rewound before it can be read: its reader is somewhere else, or nobody knows where, because it
+    /// failed.
+    astray: bool,
 }
 
 enum Sound {
@@ -226,35 +275,38 @@ enum Sound {
 
 impl Part {
     fn new(voice: Voice) -> Self {
-        Self { voice, mixer: Mixer::Pass, seam: None, held: false, failure: None }
+        Self { voice, mixer: Mixer::Pass, seam: None, held: false, astray: false }
     }
 
     /// Gets ready to be written from its start.
     fn rewind(&mut self, channels: usize) {
         self.mixer = Mixer::new(&self.voice.info().speakers, channels);
         self.seam = None;
-        self.failure = None;
         // With a block held the reader is already past that, wherever the voice is.
-        if std::mem::take(&mut self.held) || self.voice.at != self.voice.start {
-            match self.voice.reader.seek(self.voice.start) {
-                // Less than that if the media ends before it, and then that is how long it is.
-                Ok(at) => self.voice.start = at,
-                Err(failure) => self.failure = Some(failure),
-            }
-            self.voice.at = self.voice.start;
-        }
+        self.astray |= mem::take(&mut self.held) || self.voice.at != self.voice.start;
+        self.voice.at = self.voice.start;
     }
 
     /// The next of its sound, without a break: frames that are missing are made up for by silence, and frames that come
     /// twice are left out, so that on the tape a second of its time is always a second.
     fn read(&mut self, block: &mut PcmBlock) -> Result<Sound, MediaError> {
-        if let Some(failure) = self.failure.take() {
+        if mem::take(&mut self.astray)
+            && let Err(failure) = self.voice.rewind()
+        {
+            self.astray = true;
             return Err(failure);
         }
         let channels = self.voice.info().speakers.len();
         loop {
-            if !std::mem::take(&mut self.held) && !self.voice.reader.read(block)? {
-                return Ok(Sound::End);
+            if !mem::take(&mut self.held) {
+                match self.voice.read(block) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(Sound::End),
+                    Err(failure) => {
+                        self.astray = true;
+                        return Err(failure);
+                    }
+                }
             }
             let missing = block.start.saturating_sub(self.voice.at);
             if missing > 0 {
@@ -383,6 +435,17 @@ impl Recorder {
                 Step::Idle
             }
         }
+    }
+
+    /// The playing whose bytes the next step asks for, if it asks for any.
+    #[cfg(test)]
+    pub fn is_about_to_read(&mut self) -> Option<PlayingId> {
+        let part = match self.turn? {
+            Turn::Current => self.current.as_ref()?,
+            Turn::Next => self.next.as_ref()?,
+        };
+        let has_some = part.held || part.astray || !part.voice.first.is_empty() || part.voice.then.is_some();
+        (self.done == self.ready.len() && !has_some).then_some(part.voice.id)
     }
 
     pub fn obey(&mut self, order: Order) {

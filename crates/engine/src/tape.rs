@@ -36,8 +36,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-/// Bits of a frame number that the shared word keeps. A tape holds less than half of what they can tell apart, so the
-/// full number follows from any recent one ([`widen`]).
+/// Bits of a frame number that the shared word keeps. They tell twice as many apart as a tape can hold, so the full number
+/// follows from any recent one ([`widen`]).
 const INDEX_BITS: u32 = 24;
 const INDEX_MASK: u64 = (1 << INDEX_BITS) - 1;
 
@@ -94,10 +94,9 @@ impl Word {
     }
 }
 
-/// The frame number closest to `near` whose low bits are `index`.
-fn widen(index: u64, near: u64) -> u64 {
-    let ahead = index.wrapping_sub(near) & INDEX_MASK;
-    if ahead <= INDEX_MASK / 2 { near + ahead } else { near.saturating_sub(INDEX_MASK + 1 - ahead) }
+/// The first frame number from `past` on whose low bits are `index`.
+fn widen(index: u64, past: u64) -> u64 {
+    past + (index.wrapping_sub(past) & INDEX_MASK)
 }
 
 struct Tape {
@@ -275,19 +274,22 @@ pub(crate) struct TapeEditor {
 
 impl TapeEditor {
     /// How far the tape is claimed and how far it is written, as full frame numbers.
-    fn ends(&self, word: Word) -> (u64, u64) {
-        let claimed = widen(word.claimed, self.tape.released.load(Ordering::Acquire));
+    fn ends(&self) -> (u64, u64) {
+        // In this order: what was released before the word was read had been claimed by then, and so lies behind that.
+        let released = self.tape.released.load(Ordering::Acquire);
+        let word = Word::unpack(self.tape.word.load(Ordering::Acquire));
+        let claimed = widen(word.claimed, released);
         (claimed, claimed + word.unread() as u64)
     }
 
     /// The first frame the output has not taken.
     pub fn claimed(&self) -> u64 {
-        self.ends(Word::unpack(self.tape.word.load(Ordering::Acquire))).0
+        self.ends().0
     }
 
     /// The first frame that is not written.
     pub fn written(&self) -> u64 {
-        self.ends(Word::unpack(self.tape.word.load(Ordering::Acquire))).1
+        self.ends().1
     }
 
     /// Cuts off everything the output has not taken, and closes the tape to it.
@@ -330,13 +332,15 @@ impl TapeEditor {
     /// Puts `next` in place of the word it was given, along with the claimed and the written end it stands for, unless it
     /// declines. Says where the tape then ends.
     fn change(&self, next: impl Fn(Word, u64, u64) -> Option<Word>) -> Option<Cut> {
+        // In this order, as in `ends`.
+        let released = self.tape.released.load(Ordering::Acquire);
         let mut word = self.tape.word.load(Ordering::Acquire);
         loop {
             let now = Word::unpack(word);
-            let (claimed, written) = self.ends(now);
-            let next = next(now, claimed, written)?;
+            let claimed = widen(now.claimed, released);
+            let next = next(now, claimed, claimed + now.unread() as u64)?;
             match self.tape.word.compare_exchange_weak(word, next.pack(), Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(Cut { frame: widen(next.written & INDEX_MASK, claimed), edition: next.edition }),
+                Ok(_) => return Some(Cut { frame: widen(next.written, claimed), edition: next.edition }),
                 Err(changed) => word = changed,
             }
         }
@@ -551,11 +555,23 @@ mod tests {
     }
 
     #[test]
-    fn a_number_is_widened_to_the_closest_one() {
-        let near = 5 << INDEX_BITS;
-        assert_eq!(widen(3, near), near + 3);
-        assert_eq!(widen(INDEX_MASK, near), near - 1);
-        assert_eq!(widen(7, 7), 7);
+    fn the_largest_tape_can_be_full() {
+        let (mut writer, mut reader, editor) = open_tape(1, MAX_FRAMES);
+        writer.write(&vec![0.0; MAX_FRAMES]).unwrap();
+        assert_eq!((editor.claimed(), editor.written()), (0, MAX_FRAMES as u64));
+        let end = MAX_FRAMES as u64;
+        assert_eq!(editor.cut_between(end, end).map(|cut| cut.frame), Some(end));
+        reader.read(&mut vec![0.0; MAX_FRAMES]);
+        assert_eq!(editor.cut_unread().frame, end);
+    }
+
+    #[test]
+    fn a_number_is_widened_to_the_first_one_from_there() {
+        let past = 5 << INDEX_BITS;
+        assert_eq!(widen(3, past), past + 3);
+        assert_eq!(widen(3, past + 3), past + 3);
+        assert_eq!(widen(2, past + 3), past + INDEX_MASK + 3);
+        assert_eq!(widen(MAX_FRAMES as u64, past), past + MAX_FRAMES as u64);
     }
 }
 

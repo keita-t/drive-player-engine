@@ -53,7 +53,7 @@ scripts/check.sh test docs      # 一部だけ。format、lint、test、model、
 |---|---|---|
 | `test`（部品） | 変換の品質と frame の数、時計、テープ、番号の付け方 | 各 module の `tests` |
 | `test`（進行） | 何が、どの順で、どの位置として聞こえるか。スレッドを使わず、仮想の時間と出力で動かす | `crates/engine/src/studio/behaviour.rs` |
-| `test`（無作為な操作） | どんな操作、障害、届かないバイト、スレッドの入れ違いの列でも、`snapshot` の位置が、聞こえている frame と一致し、鳴るはずの frame が一つも欠けない | `crates/engine/src/studio/chaos.rs` |
+| `test`（無作為な操作） | どんな操作、障害、届かないバイト、スレッドの入れ違いの列でも、`snapshot` の位置が、聞こえている frame と一致し、鳴るはずの frame が一つも欠けない。どのサンプルレートでも、再生中の位置は実時間で進み、止まったままにならない | `crates/engine/src/studio/chaos.rs` |
 | `test`（形式） | 全 fixture が、元の frame を過不足なく返す。seek の先が通しの再生と一致する。読み取りの失敗が終わりに見えない | `crates/ffmpeg/tests/formats.rs` |
 | `test`（出力の入れ替わり） | 出力が続けて失われ、知らせが前後しても、次の出力を開く。実際のスレッドで動かす | `crates/engine/tests/outputs.rs` |
 | `test`（全体） | 実際のスレッドと FFmpeg を通して、分けた二曲が元どおりにつながる | `crates/ffmpeg/tests/playback.rs` |

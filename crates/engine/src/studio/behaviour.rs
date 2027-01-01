@@ -768,3 +768,55 @@ fn nothing_of_the_hosts_is_let_go_of_within_the_session() {
         studio.finish_record_steps(1);
     }
 }
+
+#[test]
+fn a_seek_that_failed_is_tried_again_even_to_the_same_place() {
+    let mut studio = Studio::new();
+    let playing = studio.load(TestMedia { stumbles: true, ..TestMedia::new(1, 10 * SECOND) }.item(), true);
+    studio.pass_time(ms(300));
+    studio.pause();
+    for _ in 0..2 {
+        studio.seek(playing, ms(7_000)).unwrap();
+        studio.pass_time(ms(100));
+    }
+    let before = studio.heard.len();
+    studio.play();
+    studio.pass_until(phase(Phase::Ended));
+    let after: Vec<_> = studio.heard[before..].iter().copied().filter(|heard| *heard != Heard::Silence).collect();
+    assert_eq!(after, frames(1, 7 * SECOND..10 * SECOND));
+}
+
+#[test]
+fn an_item_comes_to_its_end_even_if_what_follows_does_not_come() {
+    // Nothing of what follows comes, or its first moments and no more.
+    let rates = [RATE, 11_025, 44_100].into_iter().flat_map(|rate| [1, rate / 80].map(|stuck| (rate, stuck)));
+    for (rate, stuck) in rates {
+        let frames = u64::from(rate);
+        let mut studio = Studio::new();
+        let media = |number, stuck_at| TestMedia { rate, stuck_at, ..TestMedia::new(number, frames) };
+        let first = studio.load(media(1, None).item(), true);
+        let second = studio.set_next(first, media(2, Some(stuck.into())).item()).unwrap();
+        studio.pass_time(ms(1_500));
+        let snapshot = studio.snapshot();
+        let state = (snapshot.playing, snapshot.phase, snapshot.advancing, studio.running);
+        assert_eq!(state, (Some(second), Phase::Buffering, false, false), "at {rate} Hz, stuck at frame {stuck}");
+        studio.unstuck = true;
+        studio.pass_until(phase(Phase::Ended));
+        assert_eq!(studio.snapshot().position, ms(1_000));
+    }
+}
+
+#[test]
+fn time_ends_with_the_output_and_not_when_that_is_noticed() {
+    let mut studio = Studio::with_latency(ms(150));
+    studio.load(TestMedia::new(1, 3 * SECOND).item(), true);
+    studio.pass_time(ms(1_000));
+    studio.break_output();
+    let position = studio.snapshot().position;
+    studio.pass_time(ms(500));
+    let snapshot = studio.snapshot();
+    assert_eq!((snapshot.position, snapshot.advancing), (position, false));
+    studio.unplug();
+    studio.pass_until(phase(Phase::Ended));
+    assert_eq!(beginnings(studio.sound()), [(1, 0)]);
+}
