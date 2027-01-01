@@ -127,6 +127,11 @@ impl Input {
             // On failure this frees the context and clears the pointer.
             let opened = avformat_open_input(&mut input.context, ptr::null(), ptr::null(), ptr::null_mut());
             check(opened).map_err(|code| input.failure_or(|| MediaError::Unsupported(message(code))))?;
+            if input.is_matroska() {
+                // Several packets can share one timestamp there. FFmpeg would fill in those of the others, and add up what it
+                // rounds off.
+                (*input.context).flags |= AVFMT_FLAG_NOFILLIN;
+            }
             let described = avformat_find_stream_info(input.context, ptr::null_mut());
             check(described).map_err(|code| input.failure_or(|| MediaError::Corrupt(message(code))))?;
             // A file that was cut off in transit is no smaller file.
@@ -170,10 +175,37 @@ impl Input {
         unsafe { CStr::from_ptr((*self.format().iformat).name) }.to_string_lossy().into_owned()
     }
 
+    pub fn is_matroska(&self) -> bool {
+        self.container().starts_with("matroska")
+    }
+
     /// The name of the audio's codec.
     pub fn codec(&self) -> String {
         // SAFETY: a stream describes its codec, and the name is a static string for any value.
         unsafe { CStr::from_ptr(avcodec_get_name((*self.stream().codecpar).codec_id)) }.to_string_lossy().into_owned()
+    }
+
+    /// How long the audio is where the container only says how long all of it is together.
+    pub fn seconds(&self) -> Option<f64> {
+        let format = self.format();
+        // SAFETY: as in `select_audio`.
+        let streams = (0..format.nb_streams as usize).map(|index| unsafe { &**format.streams.add(index) });
+        let goes_on = |stream: &AVStream| {
+            // SAFETY: as in `codec`.
+            let kind = unsafe { (*stream.codecpar).codec_type };
+            kind != AVMEDIA_TYPE_ATTACHMENT && stream.disposition & AV_DISPOSITION_ATTACHED_PIC == 0
+        };
+        if streams.filter(|stream| goes_on(stream)).count() == 1 {
+            return u64::try_from(format.duration).ok().map(|duration| duration as f64 / AV_TIME_BASE);
+        }
+        // The usual programs add a tag to every stream, with hours, minutes, and seconds to the nanosecond.
+        // SAFETY: the dictionary is the stream's own, and its values are strings that live as long.
+        let tag = unsafe {
+            let tag = av_dict_get(self.stream().metadata, c"DURATION".as_ptr(), ptr::null(), AV_DICT_IGNORE_SUFFIX);
+            CStr::from_ptr(tag.as_ref()?.value)
+        };
+        let parts = tag.to_str().ok()?.split(':').map(|part| part.parse::<f64>().ok().filter(|part| *part >= 0.0));
+        parts.collect::<Option<Vec<_>>>()?.into_iter().reduce(|larger, smaller| larger * 60.0 + smaller)
     }
 
     /// Reads the next packet of the audio stream into `packet`, which holds none; `false` at the end.
@@ -207,10 +239,11 @@ impl Input {
     /// Moves to the last place the audio can be decoded from at or before `timestamp`.
     pub fn seek(&mut self, timestamp: i64) -> Result<(), MediaError> {
         // There is nothing before the first packet, and some demuxers refuse to look for it.
-        let timestamp = timestamp.max(self.beginning.unwrap_or(i64::MIN));
-        if self.container() == "caf" && timestamp < 0 {
-            // FFmpeg's demuxer for CAF goes back to the first frame that is heard, and not to the encoder's delay before it,
-            // without which that frame does not come out right. Only a demuxer that was just opened begins there.
+        let beginning = self.beginning.unwrap_or(i64::MIN);
+        let timestamp = timestamp.max(beginning);
+        // FFmpeg's demuxer for CAF goes back to the first frame that is heard, and not to the encoder's delay before it, without
+        // which that frame does not come out right. The one for Matroska goes there, but has the delay cut off only once.
+        if self.container() == "caf" && timestamp < 0 || self.is_matroska() && timestamp == beginning {
             // SAFETY: the cursor lives as long as `self`, and FFmpeg uses it only during the calls to it.
             let (bytes, size) = unsafe { ((*self.cursor).bytes.clone(), (*self.cursor).size) };
             *self = Self::open(bytes, size)?;

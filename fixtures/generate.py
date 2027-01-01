@@ -7,21 +7,29 @@ The signal is a formula (`signal` below), which the tests compute for themselves
 there is no reference file, and every decoded frame can be checked for its value and its place. It is cut at a frame that
 falls on no codec's block boundary. Playing the two halves one after the other has to give the uncut signal back.
 
-Needs an `ffmpeg` program with libmp3lame, libvorbis, libopus, libopencore-amrnb and libvo-amrwbenc. It only writes the
-test media; nothing of it becomes part of the engine.
+Needs an `ffmpeg` program with libmp3lame, libvorbis, libopus, libopencore-amrnb and libvo-amrwbenc, and `mkvmerge`. They
+only write the test media; nothing of them becomes part of the engine.
 """
 
 import math
 import pathlib
 import struct
 import subprocess
+import tempfile
 from typing import NamedTuple
 
 HERE = pathlib.Path(__file__).resolve().parent
 TAU = 2 * math.pi
 
-# Where the halves begin and end, in frames at the rates that codecs know. What is only one file is the first half.
-CUTS = {8_000: (0, 8_011, None), 16_000: (0, 16_011, None), 44_100: (0, 30_011, 52_233), 48_000: (0, 32_687, 56_901)}
+# Where the halves begin and end, in frames at the rates that codecs know. What is only one file is the first half. Those for
+# speech are longer, as their decoders do not settle within a second.
+CUTS = {
+    8_000: (0, 24_011, None),
+    16_000: (0, 48_011, None),
+    44_100: (0, 30_011, 52_233),
+    48_000: (0, 32_687, 56_901),
+    96_000: (0, 60_011, None),
+}
 
 
 class Format(NamedTuple):
@@ -34,7 +42,7 @@ class Format(NamedTuple):
     arguments: list[str]
     channels: int = 2
     # How many frames that were not in the signal are played before and after it. There are none where the file tells what
-    # its encoder added.
+    # its encoder added. What is missing at the end counts as less than none.
     lead: int = 0
     tail: int = 0
     # Whether the file states its length to the frame.
@@ -89,11 +97,13 @@ HALVES = [
     Format("webm-opus", "webm", 48_000, "lossy", [*OPUS, *MATROSKA], length="estimated"),
 ]
 
-# Ogg files of several pages of the usual size, a second each. What a demuxer makes of a seek depends on those.
+# Ogg files have pages of a second each, and what a demuxer makes of a seek depends on those.
 LONG = [
     Format("vorbis", "ogg", 44_100, "lossy", VORBIS),
     Format("opus", "opus", 48_000, "lossy", OPUS),
     Format("ogg-flac", "oga", 44_100, "exact", FLAC),
+    # mkvmerge puts several packets together, of which only the first has a timestamp, and counts other than FFmpeg does.
+    Format("mkvmerge-vorbis", "mka", 44_100, "lossy", [*VORBIS, "-f", "ogg"], 2, 0, 94, "estimated"),
 ]
 LONG_SECONDS = 4
 
@@ -102,9 +112,20 @@ SINGLES = [
     Format("caf-alac", "caf", 44_100, "exact", ALAC),
     Format("caf-opus", "caf", 48_000, "lossy", [*OPUS, "-f", "opus"]),
     Format("mka-aac", "mka", 44_100, "lossy", [*AAC, *MATROSKA], length="estimated"),
-    Format("mka-vorbis", "mka", 44_100, "lossy", [*VORBIS, *MATROSKA], length="estimated"),
+    # At this rate its blocks can begin closer to each other than the milliseconds that Matroska counts in.
+    Format("mka-vorbis", "mka", 96_000, "lossy", [*VORBIS, *MATROSKA], length="estimated"),
+    # Of two streams the first one is played, and the other one is longer.
+    Format(
+        "mka-two",
+        "mka",
+        44_100,
+        "exact",
+        ["-map", "0:a", "-map", "0:a", "-frames:a:0", "5", *FLAC, *MATROSKA],
+        tail=5 * 4_096 - 30_011,
+        length="estimated",
+    ),
     Format("mka-ac3", "mka", 44_100, "lossy", [*AC3, *MATROSKA], length="estimated"),
-    # At this rate its blocks are shorter than the milliseconds that Matroska counts in.
+    # At this rate its blocks are shorter than a millisecond.
     Format(
         "mka-truehd",
         "mka",
@@ -137,6 +158,10 @@ SINGLES = [
     Format("dts", "mp4", 48_000, "lossy", ["-c:a", "dca", "-b:a", "768k", "-strict", "-2"], 2, 512, -512),
 ]
 
+# So short that nothing can be learned from how its blocks follow each other.
+SHORT = [Format("mka-aac-short", "mka", 44_100, "lossy", AAC, length="estimated")]
+SHORT_FRAMES = 1_501
+
 # Encodings of single samples, which share everything else with those above.
 SAMPLES = [
     Format("wav-u8", "wav", 44_100, "coarse", ["-c:a", "pcm_u8"]),
@@ -162,6 +187,15 @@ SAMPLES = [
     Format("caf-s24", "caf", 44_100, "exact", ["-c:a", "pcm_s24be"]),
     Format("caf-f32", "caf", 44_100, "exact", ["-c:a", "pcm_f32le"]),
     Format("mka-s16", "mka", 44_100, "exact", ["-c:a", "pcm_s16le"], length="estimated"),
+    # Two blocks each have the same timestamp.
+    Format(
+        "mka-s16-short",
+        "mka",
+        48_000,
+        "exact",
+        ["-af", "asetnsamples=n=32:p=0", "-c:a", "pcm_s16le", *MATROSKA],
+        length="estimated",
+    ),
 ]
 
 
@@ -231,15 +265,23 @@ def opus_in_caf(format, start, end):
     return caf(format.rate, b"opus", 960, packets, header, delay, end - start)
 
 
+def mkvmerge(file, format, start, end):
+    with tempfile.NamedTemporaryFile() as encoded:
+        encode(encoded.name, format, start, end)
+        command = ["mkvmerge", "--quiet", "--no-date", "--deterministic", "0", "--output", str(HERE / file), encoded.name]
+        subprocess.run(command, check=True)
+
+
 def write(file, format, start, end):
     """Writes one file, and returns its line of the manifest."""
     if format.name == "caf-aac":
         (HERE / file).write_bytes(aac_in_caf(format, start, end))
     elif format.name == "caf-opus":
         (HERE / file).write_bytes(opus_in_caf(format, start, end))
+    elif format.name.startswith("mkvmerge"):
+        mkvmerge(file, format, start, end)
     else:
         encode(HERE / file, format, start, end)
-    # A tail that is missing is missing from the signal.
     frames, tail = end - start + min(format.tail, 0), max(format.tail, 0)
     columns = format.rate, format.channels, start, frames, format.lead, tail, format.length, format.accuracy
     return "  ".join(map(str, (file, *columns)))
@@ -256,6 +298,8 @@ def main():
     for format in SINGLES:
         start, cut, _ = CUTS[format.rate]
         lines.append(write(f"{format.name}.{format.extension}", format, start, cut))
+    for format in SHORT:
+        lines.append(write(f"{format.name}.{format.extension}", format, 0, SHORT_FRAMES))
     for format in SAMPLES:
         lines.append(write(f"{format.name}.{format.extension}", format, 0, 5_003))
     (HERE / "manifest.txt").write_text("\n".join(lines) + "\n")

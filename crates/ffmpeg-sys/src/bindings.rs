@@ -290,6 +290,28 @@ impl Default for AVChannelLayout {
     }
 }
 #[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct AVDictionaryEntry {
+    pub key: *mut ::core::ffi::c_char,
+    pub value: *mut ::core::ffi::c_char,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of AVDictionaryEntry"][::core::mem::size_of::<AVDictionaryEntry>() - 16usize];
+    ["Alignment of AVDictionaryEntry"][::core::mem::align_of::<AVDictionaryEntry>() - 8usize];
+    ["Offset of field: AVDictionaryEntry::key"][::core::mem::offset_of!(AVDictionaryEntry, key) - 0usize];
+    ["Offset of field: AVDictionaryEntry::value"][::core::mem::offset_of!(AVDictionaryEntry, value) - 8usize];
+};
+impl Default for AVDictionaryEntry {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
 #[derive(Debug)]
 pub struct AVDictionary {
     _unused: [u8; 0],
@@ -2009,6 +2031,12 @@ unsafe extern "C" {
         channel_layout: *const AVChannelLayout,
         idx: ::core::ffi::c_uint,
     ) -> AVChannel;
+    pub fn av_dict_get(
+        m: *const AVDictionary,
+        key: *const ::core::ffi::c_char,
+        prev: *const AVDictionaryEntry,
+        flags: ::core::ffi::c_int,
+    ) -> *mut AVDictionaryEntry;
     pub fn av_frame_alloc() -> *mut AVFrame;
     pub fn av_frame_free(frame: *mut *mut AVFrame);
     pub fn av_frame_unref(frame: *mut AVFrame);

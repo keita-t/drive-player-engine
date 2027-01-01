@@ -22,9 +22,11 @@ fn every_format_gives_back_the_frames_that_went_in_and_no_others() {
         assert_eq!(info.speakers, speakers, "{}", fixture.file);
         match info.length {
             Length::Exact(length) if fixture.states_length => assert_eq!(length, fixture.length(), "{}", fixture.file),
-            // Two blocks at most: one may not count in full, and one may be there for the delay alone.
+            // Two blocks at most: one may not count in full, and one may be there for the delay alone. For AMR, FFmpeg also
+            // leaves the first byte of every packet out of the bit rate.
             Length::Estimated(length) if !fixture.states_length => {
-                assert!(length.abs_diff(fixture.length()) < 2 * 1_152, "{}: {length} frames", fixture.file)
+                let tolerance = (2 * 1_152).max(fixture.length() / 20);
+                assert!(length.abs_diff(fixture.length()) < tolerance, "{}: {length} frames", fixture.file)
             }
             other => panic!("{}: {other:?}", fixture.file),
         }
@@ -48,7 +50,10 @@ fn every_format_gives_back_the_frames_that_went_in_and_no_others() {
                 assert!(cleanness > 25.0, "{}: only {cleanness:.1} dB clean", fixture.file);
             }
             Accuracy::Speech => {
-                let [before, there, after] = [lead - 1, lead, lead + 1].map(|lead| cleanness(from(lead), &signal));
+                // After that the chirp is higher than any voice.
+                let second = fixture.rate as usize;
+                let [before, there, after] =
+                    [lead - 1, lead, lead + 1].map(|lead| cleanness(&from(lead)[..second], &signal[..second]));
                 assert!(there > 3.5, "{}: only {there:.1} dB clean", fixture.file);
                 assert!(there > before.max(after) + 2.0, "{}: {before:.1}, {there:.1}, {after:.1} dB", fixture.file);
             }
@@ -119,7 +124,8 @@ fn bytes_that_stop_coming_are_a_failure_and_never_an_end() {
 /// comes to an end.
 #[test]
 fn a_damaged_stretch_is_passed_over() {
-    for fixture in fixtures() {
+    // Of the shortest one nothing would be left.
+    for fixture in fixtures().into_iter().filter(|fixture| fixture.length() > 2 * 1_152) {
         let mut bytes = fs::read(common::directory().join(&fixture.file)).unwrap();
         let (size, mut noise) = (bytes.len(), 1_u32);
         // Behind the headers, which are nearly half of the smallest files.
@@ -128,16 +134,68 @@ fn a_damaged_stretch_is_passed_over() {
             *byte = (noise >> 24) as u8;
         }
         let readable = size as u64;
-        let mut reader = open(Arc::new(BrokenOff { bytes, readable })).unwrap();
+        let mut reader =
+            open(Arc::new(BrokenOff { bytes, readable })).unwrap_or_else(|error| panic!("{}: {error}", fixture.file));
         let heard = (read_all(&mut *reader).unwrap().len() / fixture.channels) as u64;
-        // The files are so short that a tenth of one can spoil a few blocks of a tenth of a second each.
-        let plausible = fixture.length() / 4..=fixture.length() + 4 * 1_152;
+        // The files are so short that a tenth of one can spoil a few blocks of a tenth of a second each. On the other hand
+        // noise can look like packets, and those of AMR are as short as one byte.
+        let plausible = fixture.length() / 4..=(fixture.length() + 4 * 1_152).max(2 * fixture.length());
         assert!(plausible.contains(&heard), "{}: {heard} frames", fixture.file);
         for target in [fixture.length() / 2, fixture.length() * 9 / 10, 0] {
             reader.seek(target).unwrap_or_else(|error| panic!("{} to frame {target}: {error}", fixture.file));
             read_all(&mut *reader).unwrap();
         }
     }
+}
+
+/// Where timestamps say nothing, the frames before a target are counted from the beginning.
+#[test]
+fn a_seek_does_not_need_timestamps_to_be_right() {
+    let fixture = fixtures().into_iter().find(|fixture| fixture.file == "mka-s16-short.mka").unwrap();
+    let all = read_all(&mut *fixture.open()).unwrap();
+    let mut bytes = fs::read(common::directory().join(&fixture.file)).unwrap();
+    // The blocks of Matroska are an identifier, their size in two bytes, the track, and a timestamp of two bytes.
+    let blocks: Vec<_> = bytes.windows(4).enumerate().filter(|(_, head)| *head == [0xa3, 0x40, 0x84, 0x81]).collect();
+    let timestamps: Vec<_> = blocks.into_iter().map(|(at, _)| at + 5).collect();
+    assert_eq!(timestamps.len() as u64, fixture.frames / 32, "one for each block but the last, which is shorter");
+    for (block, at) in timestamps.into_iter().enumerate() {
+        bytes[at] = bytes[at].wrapping_add((block * 7 % 5) as u8);
+    }
+    let readable = bytes.len() as u64;
+    let mut reader = open(Arc::new(BrokenOff { bytes, readable })).unwrap();
+    for target in [fixture.frames / 2, fixture.frames - 1, 0, 1_000] {
+        assert_eq!(reader.seek(target).unwrap(), target);
+        assert!(read_all(&mut *reader).unwrap() == all[target as usize * 2..], "from frame {target}");
+    }
+}
+
+#[test]
+fn a_media_does_not_have_to_begin_at_zero() {
+    let fixture = fixtures().into_iter().find(|fixture| fixture.file == "mka-s16.mka").unwrap();
+    let all = read_all(&mut *fixture.open()).unwrap();
+    let mut bytes = fs::read(common::directory().join(&fixture.file)).unwrap();
+    // The time of the only cluster, in milliseconds, comes after its identifier and its size.
+    let at = bytes.windows(3).position(|time| time == [0xe7, 0x81, 0]).unwrap() + 2;
+    bytes[at] = 100;
+    let readable = bytes.len() as u64;
+    let mut reader = open(Arc::new(BrokenOff { bytes, readable })).unwrap();
+    for target in [0, 1, 4_500, 2_000] {
+        assert_eq!(reader.seek(target).unwrap(), target);
+        assert!(read_all(&mut *reader).unwrap() == all[target as usize * 2..], "from frame {target}");
+    }
+}
+
+#[test]
+fn the_length_of_another_stream_is_not_taken_for_this_one() {
+    let mut bytes = fs::read(common::directory().join("mka-two.mka")).unwrap();
+    let tags: Vec<_> = bytes.windows(8).enumerate().filter(|(_, tag)| tag == b"DURATION").map(|(at, _)| at).collect();
+    assert_eq!(tags.len(), 2, "one for each stream");
+    for at in tags {
+        bytes[at] = b'X';
+    }
+    let readable = bytes.len() as u64;
+    let reader = open(Arc::new(BrokenOff { bytes, readable })).unwrap();
+    assert_eq!(reader.info().length, Length::Unknown, "nothing tells it");
 }
 
 #[test]

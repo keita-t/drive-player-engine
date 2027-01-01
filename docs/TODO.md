@@ -112,8 +112,12 @@ MP3、MP2、ADTS、単体の AC-3 / E-AC-3 / AMR の seek は、移動先まで�
 
 Acceptance:
 
-- [ ] CBR の MP3 と、packet の長さが一定の AC-3 / AMR で、途中を読まずに正確な位置へ移動する
+- [ ] CBR の MP3 と、packet の長さが一定の AC-3 で、途中を読まずに正確な位置へ移動する
 - [ ] VBR の MP3 と ADTS で、位置の正確さを落とさない、または推定であることを `Snapshot` から判別できる
+
+Constraints:
+
+- AMR は対象にしない。通しの再生と同じ音にするため、もともと先頭から復号する。
 
 Status: 未着手
 
