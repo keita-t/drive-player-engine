@@ -5,7 +5,8 @@
 #
 # A target is a Rust target triple; without one, this machine's. Each is installed into
 # .local_build/ffmpeg/<triple>/ (include/, lib/, build-info.txt), where crates/ffmpeg-sys looks for it. A target
-# whose recipe has not changed since it was last built is left as it is.
+# whose recipe has not changed since it was last built is left as it is. DPE_BUILD_DIR names another directory in
+# place of .local_build, to this script and to that crate.
 #
 #   x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, *-apple-darwin   the machine itself
 #   aarch64-linux-android, x86_64-linux-android                           needs ANDROID_NDK_HOME or ANDROID_HOME

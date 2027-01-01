@@ -28,7 +28,8 @@ WAV、FLAC、MP3、M4A（AAC-LC、ALAC）、Ogg（Vorbis、Opus、FLAC）の音�
 
 ## 試す
 
-Rust、C コンパイラ、`make`、`curl` が必要です。準備の詳細は[セットアップと検証](docs/setup/README.md)にあります。
+Docker と VS Code があれば、[開発コンテナ](docs/setup/README.md#開発コンテナ)で開くだけで準備が終わります。使わない場合は、Rust、C コンパイラ、
+`make`、`curl` が必要です。詳細は[セットアップと検証](docs/setup/README.md)にあります。
 
 ```bash
 third-party/ffmpeg/build.sh                                        # 初回だけ。FFmpeg をビルドする

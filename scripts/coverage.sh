@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Runs the tests and writes down which lines they reach, into target/coverage/lcov.info, with a summary on the screen.
+# Runs the tests and writes down which lines they reach, into coverage/lcov.info in cargo's target directory, with a summary
+# on the screen.
 #
 #   scripts/coverage.sh
 #
@@ -11,7 +12,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-readonly OUT="$PWD/target/coverage"
+readonly OUT="${CARGO_TARGET_DIR:-$PWD/target}/coverage"
 readonly TOOLS="${LLVM_TOOLS:-$(rustc --print target-libdir)/../bin}"
 readonly LEFT_OUT='/(tests|studio|registry|library)/|/(studio|build|bindings)\.rs$'
 [ -x "$TOOLS/llvm-cov" ] || { echo "there is no llvm-cov in $TOOLS: rustup component add llvm-tools" >&2; exit 1; }

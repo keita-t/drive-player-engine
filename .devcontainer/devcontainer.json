@@ -1,0 +1,30 @@
+{
+    "name": "drive-player-engine",
+    "build": { "dockerfile": "Dockerfile" },
+
+    // What is built, and FFmpeg, outlive the container (Dockerfile).
+    "mounts": ["source=drive-player-engine-build-${devcontainerId},target=/home/vscode/build,type=volume"],
+    "postCreateCommand": "third-party/ffmpeg/build.sh && cargo fetch --locked",
+
+    // The sound server of a Linux desktop (PulseAudio, or PipeWire in its place), for `dpe play`. Where there is none the
+    // directory is empty, and only that command does not work.
+    "runArgs": ["--volume", "${localEnv:XDG_RUNTIME_DIR:/tmp}/pulse:/run/pulse"],
+    "containerEnv": { "PULSE_SERVER": "unix:/run/pulse/native" },
+
+    "customizations": {
+        "vscode": {
+            "settings": {
+                "rust-analyzer.check.command": "clippy",
+                // Its own, so that the editor and the terminal do not wait for each other.
+                "rust-analyzer.cargo.targetDir": "/home/vscode/build/target/rust-analyzer"
+            },
+            "extensions": [
+                "rust-lang.rust-analyzer",
+                "tamasfe.even-better-toml",
+                "vadimcn.vscode-lldb",
+                "github.vscode-github-actions",
+                "github.vscode-pull-request-github"
+            ]
+        }
+    }
+}

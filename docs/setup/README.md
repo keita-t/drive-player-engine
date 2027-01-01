@@ -1,6 +1,24 @@
 # セットアップと検証
 
-## 必要なもの
+## 開発コンテナ
+
+Docker と、VS Code の拡張 [Dev Containers](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers) があれば、
+ほかに何も要らない。リポジトリを VS Code で開き、コマンドパレットで「Dev Containers: Reopen in Container」を選ぶ。初回は、イメージと FFmpeg の
+ビルドに時間がかかる。終われば、以下の[ビルドと実行](#ビルドと実行)と[検証](#検証)のコマンドが、コンテナの端末でそのまま動く。
+
+- **中身は CI と同じである。** Ubuntu 24.04 と、workflow が使う版の Rust に、日々の作業に要る道具を加えている
+  （[Dockerfile](../../.devcontainer/Dockerfile)）。まれに使う道具は、要るときに足す（[テスト用メディア](#テスト用メディア)、
+  [FFmpeg の版を上げる](#ffmpeg-の版を上げる)）。
+- **ビルドの結果は作業ツリーに置かない。** FFmpeg と cargo の出力は、コンテナの `/home/vscode/build` に付けた Docker のボリュームに入る。
+  コンテナを作り直しても残る。作業ツリーに `.local_build/` と `target/` は作られず、コンテナの外でビルドした結果と混ざることもない。
+- **音は外へ流す。** Linux のデスクトップでは、`dpe play` の音が PulseAudio（または PipeWire）へ流れる。ほかの環境では鳴らない。`render` は
+  どこでも使える。
+
+Android 向けのビルドは含まない。[結合層](https://github.com/keita-t/drive-player-engine-android)が、Android SDK とともに行う。
+
+ボリュームを消すと、FFmpeg を含めて最初からビルドし直す。名前は `drive-player-engine-build-` で始まる。
+
+## コンテナを使わない場合に必要なもの
 
 | もの | 用途 |
 |---|---|
@@ -13,6 +31,8 @@
 
 ## 準備
 
+開発コンテナでは、作ったときに済んでいる。
+
 FFmpeg を一度だけビルドする。取得元のハッシュとライセンスの構成は、スクリプトが確かめる。
 
 ```bash
@@ -23,7 +43,8 @@ third-party/ffmpeg/build.sh aarch64-linux-android    # Android 向け。ANDROID_
 成果物は `.local_build/ffmpeg/<target>/` に入り、`crates/ffmpeg-sys` の build script がそこを探す。レシピが変わらなければ、次からは何もせず終わる。
 別の場所の FFmpeg を使う場合は、環境変数 `FFMPEG_PREFIX` で指定する。版が合わなければビルドは止まる。
 
-`.local_build/` と `target/` は Git に入らない。
+`.local_build/` と `target/` は Git に入らない。中身はすべて作り直せるので、いつ削除してもよい。別の場所に置くには、環境変数 `DPE_BUILD_DIR` と
+`CARGO_TARGET_DIR` で指定する。
 
 ## ビルドと実行
 
@@ -36,7 +57,7 @@ cargo run --release -p drive-player-engine-cli -- info a.flac            # 形�
 
 `render` は、本物のエンジンを通した音を、待たずにファイルへ書く。継ぎ目を波形で確かめるのに使う。
 
-ビルドした `dpe` を直接実行するときは、`LD_LIBRARY_PATH` に `.local_build/ffmpeg/<target>/lib` を加える。`cargo run` と `cargo test` では要らない。
+ビルドした `dpe` を直接実行するときは、`LD_LIBRARY_PATH` に FFmpeg の `lib`（`.local_build/ffmpeg/<target>/lib`）を加える。`cargo run` と `cargo test` では要らない。
 
 ## 検証
 
@@ -68,11 +89,11 @@ scripts/check.sh test docs      # 一部だけ。format、lint、test、model、
 ### カバレッジ
 
 ```bash
-rustup component add llvm-tools     # 初回だけ
+rustup component add llvm-tools     # 初回だけ。開発コンテナには入っている
 scripts/coverage.sh
 ```
 
-テストが通った行を数え、画面に一覧を、`target/coverage/lcov.info` に詳細を書く。テストとその道具、自動生成した宣言は数えない。
+テストが通った行を数え、画面に一覧を、cargo の出力先の `coverage/lcov.info` に詳細を書く。テストとその道具、自動生成した宣言は数えない。
 `crates/cpal` は音声デバイスが要るため、テストは通らない。
 
 ### CI
@@ -88,16 +109,31 @@ scripts/coverage.sh
 カバレッジは [coverage.yml](../../.github/workflows/coverage.yml) が測り、[Codecov](https://app.codecov.io/github/keita-t/drive-player-engine-core)
 へ送る。Codecov の判定は参考として表示するだけで、CI の成否には影響しない。送信には、リポジトリの secret `CODECOV_TOKEN` を使う。
 
-Rust の版は workflow で固定している。上げるときは、両方の workflow と `Cargo.toml` の `rust-version` を見直す。
+Rust の版は workflow で固定している。上げるときは、両方の workflow、[Dockerfile](../../.devcontainer/Dockerfile)、`Cargo.toml` の
+`rust-version` を見直す。
 
 ## テスト用メディア
 
 `fixtures/` のファイルは、数式で決まる一つの信号を途中で二つに分け、各形式にしたものである。`-long` の付くものは、page の区切りが seek に
 影響する Ogg のために、二つに分けずに長くしてある。テストは同じ数式から期待値を計算する。
-作り直すには、`libmp3lame`、`libvorbis`、`libopus` を含む `ffmpeg` コマンドを用意して、次を実行する。
+作り直すには、`libmp3lame`、`libvorbis`、`libopus` を含む、エンジンと同じ版の `ffmpeg` コマンドを用意して、次を実行する。
 
 ```bash
 fixtures/generate.py
+```
+
+Ubuntu の package の `ffmpeg` は古く、作ったファイルがテストに合わない。開発コンテナでは、取得済みの source から、生成に要る部分だけを
+ビルドする。
+
+```bash
+sudo apt-get update && sudo apt-get install -y libmp3lame-dev libvorbis-dev libopus-dev
+mkdir -p ~/build/ffmpeg-program && cd ~/build/ffmpeg-program
+../ffmpeg/src/ffmpeg-*/configure --disable-everything --disable-autodetect --disable-doc --disable-ffplay --disable-ffprobe \
+    --enable-libmp3lame --enable-libvorbis --enable-libopus --enable-protocol=file,pipe,fd --enable-filter=aresample,aformat,anull \
+    --enable-demuxer='pcm*' --enable-decoder='pcm*' --enable-muxer=wav,flac,ipod,mp3,ogg,oga,opus \
+    --enable-encoder='pcm*,flac,alac,aac,libmp3lame,libvorbis,libopus'
+make -j"$(nproc)" ffmpeg
+cd - && PATH="$HOME/build/ffmpeg-program:$PATH" fixtures/generate.py
 ```
 
 `ffmpeg` コマンドは生成に使うだけで、エンジンには含まれない。形式を加える手順は[デコード](../architecture/media.md#形式を追加する)を参照する。
@@ -107,5 +143,6 @@ fixtures/generate.py
 1. 新しい release の署名を確かめ、`third-party/ffmpeg/source.properties` の版、URL、SHA-256 を書き換える。
 2. `third-party/ffmpeg/build.sh` を実行する。
 3. major version が変わった場合は、`crates/ffmpeg-sys/generate.sh` で C の宣言を作り直し、`build.rs` の版を合わせる。`bindgen` と clang が要る。
-   clang は Android NDK のものでもよい（スクリプトの冒頭に例がある）。
+   開発コンテナでは、`sudo apt-get update && sudo apt-get install -y clang libclang-dev` と
+   `cargo install --locked --version 0.73.2 bindgen-cli` で入る。clang は Android NDK のものでもよい（スクリプトの冒頭に例がある）。
 4. `scripts/check.sh` を実行する。
