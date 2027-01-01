@@ -127,6 +127,11 @@ impl Input {
             // On failure this frees the context and clears the pointer.
             let opened = avformat_open_input(&mut input.context, ptr::null(), ptr::null(), ptr::null_mut());
             check(opened).map_err(|code| input.failure_or(|| MediaError::Unsupported(message(code))))?;
+            if input.is_matroska() {
+                // Several packets can share one timestamp there. FFmpeg would fill in those of the others, and add up what it
+                // rounds off.
+                (*input.context).flags |= AVFMT_FLAG_NOFILLIN;
+            }
             let described = avformat_find_stream_info(input.context, ptr::null_mut());
             check(described).map_err(|code| input.failure_or(|| MediaError::Corrupt(message(code))))?;
             // A file that was cut off in transit is no smaller file.
@@ -170,10 +175,52 @@ impl Input {
         unsafe { CStr::from_ptr((*self.format().iformat).name) }.to_string_lossy().into_owned()
     }
 
+    pub fn is_matroska(&self) -> bool {
+        self.container().starts_with("matroska")
+    }
+
     /// The name of the audio's codec.
     pub fn codec(&self) -> String {
         // SAFETY: a stream describes its codec, and the name is a static string for any value.
         unsafe { CStr::from_ptr(avcodec_get_name((*self.stream().codecpar).codec_id)) }.to_string_lossy().into_owned()
+    }
+
+    /// The timestamp of the stream's first packet, if it was read and has one.
+    pub fn beginning(&self) -> Option<i64> {
+        self.beginning.filter(|timestamp| *timestamp != AV_NOPTS_VALUE)
+    }
+
+    /// How many seconds the audio has, where the container only says how long all of it is together. It begins `start` seconds
+    /// into the media.
+    pub fn seconds(&self, start: f64) -> Option<f64> {
+        let (format, stream) = (self.format(), self.stream());
+        // SAFETY: as in `select_audio`.
+        let streams = (0..format.nb_streams as usize).map(|index| unsafe { &**format.streams.add(index) });
+        let goes_on = |stream: &AVStream| {
+            // SAFETY: as in `codec`.
+            let kind = unsafe { (*stream.codecpar).codec_type };
+            kind != AVMEDIA_TYPE_ATTACHMENT && stream.disposition & AV_DISPOSITION_ATTACHED_PIC == 0
+        };
+        // SAFETY: both dictionaries belong to the context, which is open.
+        let tag = |key| unsafe { tag(stream.metadata, key) };
+        let stated = if streams.filter(|stream| goes_on(stream)).count() == 1 {
+            u64::try_from(format.duration).ok()? as f64 / AV_TIME_BASE
+        } else {
+            // The usual programs add a tag to every stream.
+            parse_time(tag(c"DURATION")?)?
+        };
+        // FFmpeg states the time at which a stream ends, and mkvmerge, which also lists the tags it has added, how long it is.
+        // For most streams that is the same, as they begin with the media.
+        // SAFETY: as above.
+        let is_by_ffmpeg =
+            unsafe { self::tag(format.metadata, c"encoder") }.is_some_and(|name| name.starts_with("Lavf"));
+        let is_by_mkvmerge = tag(c"_STATISTICS_TAGS").is_some();
+        match (is_by_ffmpeg, is_by_mkvmerge) {
+            _ if start < 0.1 => Some(stated),
+            (true, false) => Some(stated - start).filter(|length| *length >= 0.0),
+            (false, true) => Some(stated),
+            _ => None,
+        }
     }
 
     /// Reads the next packet of the audio stream into `packet`, which holds none; `false` at the end.
@@ -207,7 +254,16 @@ impl Input {
     /// Moves to the last place the audio can be decoded from at or before `timestamp`.
     pub fn seek(&mut self, timestamp: i64) -> Result<(), MediaError> {
         // There is nothing before the first packet, and some demuxers refuse to look for it.
-        let timestamp = timestamp.max(self.beginning.unwrap_or(i64::MIN));
+        let beginning = self.beginning.unwrap_or(i64::MIN);
+        let timestamp = timestamp.max(beginning);
+        // FFmpeg's demuxer for CAF goes back to the first frame that is heard, and not to the encoder's delay before it, without
+        // which that frame does not come out right. The one for Matroska goes there, but has the delay cut off only once.
+        if self.container() == "caf" && timestamp < 0 || self.is_matroska() && timestamp == beginning {
+            // SAFETY: the cursor lives as long as `self`, and FFmpeg uses it only during the calls to it.
+            let (bytes, size) = unsafe { ((*self.cursor).bytes.clone(), (*self.cursor).size) };
+            *self = Self::open(bytes, size)?;
+            return Ok(());
+        }
         if self.container() == "ogg" {
             // Only some packets of a page state their time. FFmpeg fills in the others, and after a seek it may begin with the
             // time of one and the bytes of another.
@@ -230,6 +286,25 @@ impl Input {
     fn failure_or(&mut self, otherwise: impl FnOnce() -> MediaError) -> MediaError {
         self.take_failure().unwrap_or_else(otherwise)
     }
+}
+
+/// The value of a tag, of which the key may go on with a language.
+///
+/// # Safety
+///
+/// `tags` has to be valid, or null, for as long as the value is used.
+unsafe fn tag<'a>(tags: *const AVDictionary, key: &CStr) -> Option<&'a str> {
+    // SAFETY: entries and their values, which are strings, live as long as the dictionary.
+    unsafe {
+        let entry = av_dict_get(tags, key.as_ptr(), ptr::null(), AV_DICT_IGNORE_SUFFIX).as_ref()?;
+        CStr::from_ptr(entry.value).to_str().ok()
+    }
+}
+
+/// The seconds in a time of hours, minutes, and seconds, which may have a fraction.
+fn parse_time(time: &str) -> Option<f64> {
+    let parts = time.split(':').map(|part| part.parse().ok().filter(|part| *part >= 0.0));
+    parts.collect::<Option<Vec<f64>>>()?.into_iter().reduce(|larger, smaller| larger * 60.0 + smaller)
 }
 
 impl Drop for Input {

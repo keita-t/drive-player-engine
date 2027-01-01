@@ -4,33 +4,75 @@
 # This list is where the engine's formats are decided. To add one, name its parts here, run build.sh, and
 # give it a fixture (fixtures/generate.py): the format tests then hold it to the same rules as the others.
 
-# WAV
+# Containers that hold almost any of the codecs below: WAV, AIFF / AIFC, CAF, MP4 / M4A / 3GP / MOV, Matroska / WebM, Ogg
 demuxer wav
+demuxer aiff
+demuxer caf
+demuxer mov
+demuxer matroska
+demuxer ogg
+
+# PCM: little-endian as in WAV, big-endian as in AIFF, and companded as in telephony
 decoder pcm_u8
 decoder pcm_s16le
 decoder pcm_s24le
 decoder pcm_s32le
 decoder pcm_f32le
+decoder pcm_f64le
+decoder pcm_s8
+decoder pcm_s16be
+decoder pcm_s24be
+decoder pcm_s32be
+decoder pcm_f32be
+decoder pcm_f64be
+decoder pcm_alaw
+decoder pcm_mulaw
 
-# FLAC
+# IMA ADPCM, as in WAV and as in QuickTime, AIFC and CAF
+decoder adpcm_ima_wav
+decoder adpcm_ima_qt
+
+# FLAC, also on its own
 demuxer flac
 parser flac
 decoder flac
 
-# MP3
+# ALAC
+decoder alac
+
+# MP3, MP2 and MP1, also on their own
 demuxer mp3
 parser mpegaudio
 decoder mp3float
+decoder mp2float
+decoder mp1float
 
-# MP4 / M4A, with AAC or ALAC
-demuxer mov
+# AAC, also on its own (ADTS)
+demuxer aac
 parser aac
 decoder aac
-decoder alac
 
-# Ogg, with Vorbis, Opus or FLAC
-demuxer ogg
+# Vorbis and Opus
 parser vorbis
-parser opus
 decoder vorbis
+parser opus
 decoder opus
+
+# AC-3 and E-AC-3, also on their own
+demuxer ac3
+demuxer eac3
+parser ac3
+decoder ac3
+decoder eac3
+
+# DTS and TrueHD
+parser dca
+decoder dca
+parser mlp
+decoder truehd
+
+# AMR, narrowband and wideband, also on its own
+demuxer amr
+parser amr
+decoder amrnb
+decoder amrwb

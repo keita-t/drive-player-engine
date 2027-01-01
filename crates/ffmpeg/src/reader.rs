@@ -8,7 +8,12 @@ use std::{
 use drive_player_engine::{AudioReader, ByteSource, Length, MediaError, MediaInfo, MediaOpener, PcmBlock, Speaker};
 use ffmpeg_sys::*;
 
-use crate::{decoder::Decoder, input::Input, numbering::Numbering, samples};
+use crate::{
+    decoder::Decoder,
+    input::Input,
+    numbering::{Beginning, Numbering, Run},
+    samples,
+};
 
 /// Opens media with FFmpeg.
 ///
@@ -36,6 +41,10 @@ struct FfmpegReader {
     preroll: i64,
     /// Decoded, and not handed out yet.
     ahead: VecDeque<PcmBlock>,
+    /// What comes after that, with its timestamp, if it had to be decoded to see whether there is more.
+    following: Option<(PcmBlock, i64)>,
+    /// The number of the frame after all that was decoded, once a timestamp has told.
+    end: Option<i64>,
 }
 
 impl FfmpegReader {
@@ -55,11 +64,16 @@ impl FfmpegReader {
         }
 
         let stream = input.stream();
-        let origin = if stream.start_time == AV_NOPTS_VALUE { 0 } else { stream.start_time };
+        // Where nothing states when a stream starts, it is with the first sound, but what comes before zero is the encoder's.
+        let origin = match stream.start_time {
+            AV_NOPTS_VALUE if first.pts == AV_NOPTS_VALUE => input.beginning().unwrap_or(0).max(0),
+            AV_NOPTS_VALUE => first.pts.max(0),
+            start => start,
+        };
         let numbering = Numbering::new(origin, stream.time_base, sample_rate);
         // Usually the decoder has already cut off an encoder's delay, on the demuxer's word.
         let delay = -numbering.frame_at(first.pts).unwrap_or(0);
-        let mut block = PcmBlock::default();
+        let (mut block, timestamp) = (PcmBlock::default(), first.pts);
         fill(&mut block, first)?;
 
         let codec = input.codec();
@@ -73,16 +87,49 @@ impl FfmpegReader {
             bit_rate: [parameters.bit_rate, input.format().bit_rate]
                 .into_iter()
                 .find_map(|rate| u64::try_from(rate).ok().filter(|rate| *rate > 0)),
-            length: length(&input, &numbering),
+            length: length(&input, &numbering, sample_rate),
             codec: codec.clone(),
         };
         let preroll = preroll(&codec).max(parameters.seek_preroll.into());
-        let mut reader = Self { input, decoder, info, numbering, preroll, ahead: VecDeque::new() };
-        if !block.samples.is_empty() {
-            reader.ahead.push_back(block);
+        let following = (!block.samples.is_empty()).then_some((block, timestamp));
+        let mut reader =
+            Self { input, decoder, info, numbering, preroll, ahead: VecDeque::new(), following, end: None };
+        if reader.numbering.is_rounded() {
+            reader.measure_blocks(-delay)?;
         }
         reader.pass_over(delay)?;
         Ok(reader)
+    }
+
+    /// Learns from the first blocks, of which the very first begins at the frame `first`, what the timestamps of others mean.
+    fn measure_blocks(&mut self, first: i64) -> Result<(), MediaError> {
+        // An encoder's delay may have been cut off the first one. It is then shorter, and its timestamp was rounded again.
+        let Some((timestamp, frames)) = self.look_ahead()? else { return Ok(()) };
+        self.numbering.begin_learning(timestamp, first + frames);
+        let (mut step, mut run) = (0, Run::default());
+        while run.frames < self.numbering.enough()
+            && let Some((timestamp, frames)) = self.look_ahead()?
+        {
+            if run.frames == 0 {
+                // Those of Vorbis are of two sizes, the smaller one of no less than 256 with the usual encoders. What comes out
+                // of a block is a quarter of it and a quarter of the one before.
+                step = if self.info.codec == "vorbis" { 256 / 4 } else { frames };
+            } else if self.numbering.learn(&run, step) {
+                // This only after another block has followed: the last one of all is shorter, and no measure for others.
+                break;
+            }
+            self.numbering.append(&mut run, timestamp, frames);
+        }
+        Ok(())
+    }
+
+    /// Decodes the next block to hand it out later, and returns its timestamp and how many frames there are in it.
+    fn look_ahead(&mut self) -> Result<Option<(i64, i64)>, MediaError> {
+        let mut block = PcmBlock::default();
+        let Some(timestamp) = self.decode(&mut block)? else { return Ok(None) };
+        let frames = self.frames(&block);
+        self.ahead.push_back(block);
+        Ok(Some((timestamp, frames)))
     }
 
     /// How many frames there are in `block`.
@@ -107,6 +154,43 @@ impl FfmpegReader {
 
     /// Decodes the next frames into `block`, and returns their timestamp; `None` at the end.
     fn decode(&mut self, block: &mut PcmBlock) -> Result<Option<i64>, MediaError> {
+        let timestamp = match self.following.take() {
+            Some((following, timestamp)) => {
+                *block = following;
+                timestamp
+            }
+            None => match self.decode_block(block)? {
+                Some(timestamp) => timestamp,
+                None => return Ok(None),
+            },
+        };
+        let frames = self.frames(block);
+        let end = self.numbering.frame_at(timestamp).or(self.end).map(|first| first + frames);
+        self.end = end;
+        if let Some(padding) = end.map(|end| self.padding(end - frames, end)).filter(|padding| *padding > 0) {
+            let mut following = PcmBlock::default();
+            match self.decode_block(&mut following)? {
+                // The stated length is wrong, and what is there is heard.
+                Some(timestamp) => self.following = Some((following, timestamp)),
+                None => block.samples.truncate((frames - padding) as usize * self.info.speakers.len()),
+            }
+        }
+        Ok(Some(timestamp))
+    }
+
+    /// How many frames are only there to fill up the block from the frame `first` to before `end`, should it be the last.
+    ///
+    /// Most containers say that of the block itself, and FFmpeg does what they say. Some have only the length of the whole:
+    /// WAV, and MP4 where it was written piece by piece.
+    fn padding(&self, first: i64, end: i64) -> i64 {
+        match self.info.length {
+            Length::Exact(length) if (first + 1..end).contains(&(length as i64)) => end - length as i64,
+            _ => 0,
+        }
+    }
+
+    /// As [`decode`](Self::decode), for the next block as the decoder gives it.
+    fn decode_block(&mut self, block: &mut PcmBlock) -> Result<Option<i64>, MediaError> {
         while let Some(frame) = self.decoder.next(&mut self.input)? {
             if frame.sample_rate as u32 != self.info.sample_rate
                 || frame.ch_layout.nb_channels as usize != self.info.speakers.len()
@@ -126,30 +210,37 @@ impl FfmpegReader {
     /// say where it is.
     fn land(&mut self, from: i64, target: u64) -> Result<Option<u64>, MediaError> {
         self.ahead.clear();
+        self.following = None;
+        self.end = None;
         self.input.seek(self.numbering.timestamp_of(from))?;
-        self.decoder.flush();
+        self.decoder.flush(&self.input)?;
 
-        // The first frame with a timestamp says which ones those before it are, so they are kept until then.
-        let mut unnumbered = 0;
+        // Until the timestamps have told which frames these are, all of them are kept.
+        let mut run = Run::default();
         let first = loop {
-            let mut block = PcmBlock::default();
-            let Some(timestamp) = self.decode(&mut block)? else {
-                // At the beginning it is known without.
-                break (from <= 0 && unnumbered > 0).then_some(0);
+            let Some((timestamp, frames)) = self.look_ahead()? else {
+                // At the beginning it is known without them, unless they are only too few to tell.
+                break (from <= 0 && run.frames > 0 && !self.numbering.is_rounded()).then_some(0);
             };
-            let frames = self.frames(&block);
-            self.ahead.push_back(block);
-            if let Some(number) = self.numbering.frame_at(timestamp) {
-                break Some(number - unnumbered);
+            if from <= 0
+                && run.frames == 0
+                && let Some(first) = self.numbering.beginning_of_first(timestamp, frames)
+            {
+                break Some(first);
             }
-            unnumbered += frames;
+            self.numbering.append(&mut run, timestamp, frames);
+            match self.numbering.beginning(&run) {
+                Beginning::At(first) => break Some(first),
+                Beginning::Unclear => {}
+                Beginning::Unknown => break None,
+            }
         };
         match first {
             Some(first) if first <= target as i64 => {
                 let missing = self.pass_over(target as i64 - first)?;
                 Ok(Some(target - missing as u64))
             }
-            None if unnumbered == 0 => Ok(match self.info.length {
+            None if run.frames == 0 => Ok(match self.info.length {
                 Length::Exact(length) => Some(length).filter(|length| *length <= target),
                 _ => None,
             }),
@@ -203,10 +294,18 @@ fn fill(block: &mut PcmBlock, frame: &AVFrame) -> Result<(), MediaError> {
 }
 
 /// How long the audio is, as far as the container knows.
-fn length(input: &Input, numbering: &Numbering) -> Length {
+fn length(input: &Input, numbering: &Numbering, sample_rate: u32) -> Length {
     let (stream, format) = (input.stream(), input.format());
-    if stream.duration == AV_NOPTS_VALUE || stream.duration < 0 {
-        return Length::Unknown;
+    let is_from_size = format.duration_estimation_method == AVFMT_DURATION_FROM_BITRATE;
+    if input.container() == "caf" && is_from_size && stream.nb_frames > 0 {
+        // Where all frames have the same size there is no other statement, and the demuxer has counted them.
+        return Length::Exact(stream.nb_frames as u64);
+    }
+    if input.is_matroska() || stream.duration < 0 {
+        // Matroska only states how long the longest stream is, and FFmpeg takes that for the length of each.
+        return input
+            .seconds(numbering.start())
+            .map_or(Length::Unknown, |seconds| Length::Estimated((seconds * f64::from(sample_rate)).round() as u64));
     }
     let mut frames = numbering.frames_in(stream.duration);
     // For Opus in Ogg, FFmpeg counts the encoder's delay in, unlike for anything else.
@@ -215,11 +314,7 @@ fn length(input: &Input, numbering: &Numbering) -> Length {
         let delay = unsafe { (*stream.codecpar).initial_padding };
         frames = frames.saturating_sub(u64::try_from(delay).unwrap_or(0));
     }
-    if format.duration_estimation_method == AVFMT_DURATION_FROM_BITRATE {
-        Length::Estimated(frames)
-    } else {
-        Length::Exact(frames)
-    }
+    if is_from_size || numbering.is_rounded() { Length::Estimated(frames) } else { Length::Exact(frames) }
 }
 
 /// How many frames a decoder of `codec` needs to settle, where that is more than what the container states.
@@ -227,13 +322,19 @@ fn length(input: &Input, numbering: &Numbering) -> Length {
 /// Transform codecs compute each block from the one before it as well, and some carry more: an MP3 frame may take bits
 /// from up to nine frames back, and HE-AAC rebuilds its upper band from the history of the lower one. Opus states the
 /// loudness of its bands as differences; the 80 ms its specification asks for leave an error of -50 dB, which halves with
-/// every further block.
+/// every further block. AMR repeats what it has heard, and a steady tone for seconds. Its wideband makes up the highest sounds
+/// from random numbers: those are others after every seek, and as loud.
 fn preroll(codec: &str) -> i64 {
     match codec {
         "mp3" => 12 * 1152,
+        "mp1" | "mp2" => 2 * 1152,
         "aac" => 8 * 2048,
         "vorbis" => 2 * 8192,
-        "opus" => 20 * 960,
+        "opus" => 30 * 960,
+        "ac3" | "eac3" => 2 * 1536,
+        "dts" => 4 * 4096,
+        "amr_nb" => 500 * 160,
+        "amr_wb" => 500 * 320,
         _ => 0,
     }
 }

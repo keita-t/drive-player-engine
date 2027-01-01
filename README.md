@@ -23,8 +23,12 @@
 
 ## 対応形式
 
-WAV、FLAC、MP3、M4A（AAC-LC、ALAC）、Ogg（Vorbis、Opus、FLAC）の音声を再生します。動画はまだ再生できません。
-形式の追加方法は[デコード](docs/architecture/media.md#形式を追加する)を参照してください。
+次の音声を再生します。動画はまだ再生できません。
+
+- **容れ物:** WAV、AIFF / AIFC、CAF、FLAC、MP3、MP4 / M4A / 3GP、Matroska / WebM、Ogg、ADTS
+- **コーデック:** PCM、FLAC、ALAC、MP3（MP1、MP2 を含む）、AAC、Vorbis、Opus、AC-3、E-AC-3、DTS、TrueHD、AMR、IMA ADPCM
+
+組み合わせごとの詳細と、形式の追加方法は[デコード](docs/architecture/media.md#対応形式)を参照してください。
 
 ## 試す
 

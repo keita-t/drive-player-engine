@@ -71,3 +71,37 @@ Ogg は、完結したファイルをそのまま後ろにつなげてよい（c
 Revisit when: つなげた Ogg を実際に再生する需要が出たとき、または読み取りを増やさずに見分けられるとき
 Related: [対応形式](architecture/media.md#対応形式)
 Trace: [PR #1](https://github.com/keita-t/drive-player-engine-core/pull/1)（commit `8b1fca7` の `chain.rs` に実装例がある）
+
+### 対応しない音声形式
+
+ExoPlayer が扱う音声形式のうち、次のものは鳴らせない。どれも `components.txt` への追加だけでは足りない。
+
+| 形式 | 足りないもの |
+|---|---|
+| AC-4 | FFmpeg にデコーダーがない。ExoPlayer も端末のデコーダーに任せている |
+| MPEG-H 3D Audio | FFmpeg では `libmpeghdec` だけが復号でき、そのライセンスは LGPL と両立しない（`--enable-nonfree` が要る） |
+| IAMF | FFmpeg は容れ物と中の音を読めるが、それらを一つの音に混ぜる処理を持たない。`libiamf` を加えるか、自作する必要がある |
+| DTS:X（DTS-UHD Profile 2） | FFmpeg にデコーダーがない |
+| MIDI | 音そのものを含まない。シンセサイザーと音色のデータが要る |
+
+AC-4、MPEG-H、DTS:X は、Android では端末の MediaCodec で復号できることがある。その場合は結合層に別の `MediaOpener` を作ることになるが、
+前後の余分と seek の正確さが端末の実装に依存する。
+
+Revisit when: これらのファイルを再生する需要が出たとき、または FFmpeg の LGPL の範囲にデコーダーが加わったとき
+Related: [対応形式](architecture/media.md#対応形式)
+
+### 動画用の容れ物に入った音声
+
+MPEG-TS、MPEG-PS、FLV、AVI の音声。demuxer を加えれば音は鳴るが、時刻の飛びや途中からの開始が普通にあり、frame の位置を保証するための検討が
+形式ごとに要る。音声だけのファイルに使われることは少ないため、音声だけを扱う間は見送る。
+
+Revisit when: [動画の再生](TODO.md#動画を再生する)に着手するとき
+Related: [対応形式](architecture/media.md#対応形式)
+
+### 古い QuickTime の音声コーデック
+
+CAF、AIFC、MOV には、MACE、QDM2、GSM、QCELP、iLBC などの古いコーデックも入る。FFmpeg にデコーダーはあるが、試すためのファイルを作れず、
+約束を満たすか確かめられない。
+
+Revisit when: 実物のファイルが手に入り、再生する需要が出たとき
+Related: [対応形式](architecture/media.md#対応形式)

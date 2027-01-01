@@ -1,26 +1,75 @@
-# file  rate  first frame  frames  accuracy
-wav-a.wav  44100  0  30011  exact
-wav-b.wav  44100  30011  22222  exact
-flac-a.flac  44100  0  30011  exact
-flac-b.flac  44100  30011  22222  exact
-alac-a.m4a  44100  0  30011  exact
-alac-b.m4a  44100  30011  22222  exact
-aac-a.m4a  44100  0  30011  lossy
-aac-b.m4a  44100  30011  22222  lossy
-mp3-vbr-a.mp3  44100  0  30011  lossy
-mp3-vbr-b.mp3  44100  30011  22222  lossy
-mp3-cbr-a.mp3  44100  0  30011  lossy
-mp3-cbr-b.mp3  44100  30011  22222  lossy
-vorbis-a.ogg  44100  0  30011  lossy
-vorbis-b.ogg  44100  30011  22222  lossy
-opus-a.opus  48000  0  32687  lossy
-opus-b.opus  48000  32687  24214  lossy
-ogg-flac-a.oga  44100  0  30011  exact
-ogg-flac-b.oga  44100  30011  22222  exact
-vorbis-long.ogg  44100  0  177634  lossy
-opus-long.opus  48000  0  193234  lossy
-ogg-flac-long.oga  44100  0  177634  exact
-wav-u8.wav  44100  0  5003  coarse
-wav-s24.wav  44100  0  5003  exact
-wav-s32.wav  44100  0  5003  exact
-wav-f32.wav  44100  0  5003  exact
+# file  rate  channels  first frame  frames  lead  tail  length  accuracy
+wav-a.wav  44100  2  0  30011  0  0  exact  exact
+wav-b.wav  44100  2  30011  22222  0  0  exact  exact
+flac-a.flac  44100  2  0  30011  0  0  exact  exact
+flac-b.flac  44100  2  30011  22222  0  0  exact  exact
+alac-a.m4a  44100  2  0  30011  0  0  exact  exact
+alac-b.m4a  44100  2  30011  22222  0  0  exact  exact
+aac-a.m4a  44100  2  0  30011  0  0  exact  lossy
+aac-b.m4a  44100  2  30011  22222  0  0  exact  lossy
+mp3-vbr-a.mp3  44100  2  0  30011  0  0  exact  lossy
+mp3-vbr-b.mp3  44100  2  30011  22222  0  0  exact  lossy
+mp3-cbr-a.mp3  44100  2  0  30011  0  0  exact  lossy
+mp3-cbr-b.mp3  44100  2  30011  22222  0  0  exact  lossy
+vorbis-a.ogg  44100  2  0  30011  0  0  exact  lossy
+vorbis-b.ogg  44100  2  30011  22222  0  0  exact  lossy
+opus-a.opus  48000  2  0  32687  0  0  exact  lossy
+opus-b.opus  48000  2  32687  24214  0  0  exact  lossy
+ogg-flac-a.oga  44100  2  0  30011  0  0  exact  exact
+ogg-flac-b.oga  44100  2  30011  22222  0  0  exact  exact
+caf-aac-a.caf  44100  2  0  30011  0  0  exact  lossy
+caf-aac-b.caf  44100  2  30011  22222  0  0  exact  lossy
+mka-flac-a.mka  44100  2  0  30011  0  0  estimated  exact
+mka-flac-b.mka  44100  2  30011  22222  0  0  estimated  exact
+webm-opus-a.webm  48000  2  0  32687  0  0  estimated  lossy
+webm-opus-b.webm  48000  2  32687  24214  0  0  estimated  lossy
+vorbis-long.ogg  44100  2  0  177634  0  0  exact  lossy
+opus-long.opus  48000  2  0  193234  0  0  exact  lossy
+ogg-flac-long.oga  44100  2  0  177634  0  0  exact  exact
+mkvmerge-vorbis-long.mka  44100  2  0  177634  0  94  estimated  lossy
+caf-alac.caf  44100  2  0  30011  0  0  exact  exact
+caf-opus.caf  48000  2  0  32687  0  0  exact  lossy
+mka-aac.mka  44100  2  0  30011  0  0  estimated  lossy
+mka-vorbis.mka  96000  2  0  60011  0  0  estimated  lossy
+mka-two.mka  44100  2  0  20480  0  0  estimated  exact
+mka-late.mka  44100  2  0  20480  0  0  estimated  exact
+mka-ac3.mka  44100  2  0  30011  0  0  estimated  lossy
+mka-truehd.mka  44100  2  0  30011  0  0  estimated  exact
+mp4-eac3.mp4  48000  2  0  32687  0  0  exact  lossy
+mp4-opus.mp4  48000  2  0  32687  0  0  exact  lossy
+fmp4-flac.mp4  44100  2  0  30011  0  0  exact  exact
+wav-ima.wav  44100  2  0  30011  0  0  exact  lossy
+bare.mp3  44100  2  0  30011  1105  1140  estimated  lossy
+bare.mp2  44100  2  0  30011  481  612  estimated  lossy
+bare.aac  44100  2  0  30011  1024  709  estimated  noisy
+bare.ac3  48000  2  0  32687  256  849  estimated  lossy
+bare.eac3  48000  2  0  32687  256  849  estimated  lossy
+bare.amr  8000  1  0  96011  40  109  estimated  speech
+bare.awb  16000  1  0  192011  95  214  estimated  speech
+amr.3gp  8000  1  0  96011  40  10  exact  speech
+dts.mp4  48000  2  0  32175  512  0  exact  lossy
+mka-aac-short.mka  44100  2  0  1501  0  0  estimated  lossy
+wav-u8.wav  44100  2  0  5003  0  0  exact  coarse
+wav-s24.wav  44100  2  0  5003  0  0  exact  exact
+wav-s32.wav  44100  2  0  5003  0  0  exact  exact
+wav-f32.wav  44100  2  0  5003  0  0  exact  exact
+wav-f64.wav  44100  2  0  5003  0  0  exact  exact
+wav-alaw.wav  44100  2  0  5003  0  0  exact  lossy
+wav-ulaw.wav  44100  2  0  5003  0  0  exact  lossy
+aiff-s8.aiff  44100  2  0  5003  0  0  exact  coarse
+aiff-s16.aiff  44100  2  0  5003  0  0  exact  exact
+aiff-s24.aiff  44100  2  0  5003  0  0  exact  exact
+aiff-s32.aiff  44100  2  0  5003  0  0  exact  exact
+aifc-sowt.aifc  44100  2  0  5003  0  0  exact  exact
+aifc-f32.aifc  44100  2  0  5003  0  0  exact  exact
+aifc-f64.aifc  44100  2  0  5003  0  0  exact  exact
+aifc-alaw.aifc  44100  2  0  5003  0  0  exact  lossy
+aifc-ulaw.aifc  44100  2  0  5003  0  0  exact  lossy
+aifc-ima4.aifc  44100  2  0  5003  0  53  exact  noisy
+caf-ima4.caf  44100  2  0  5003  0  0  exact  noisy
+caf-s16.caf  44100  2  0  5003  0  0  exact  exact
+caf-s24.caf  44100  2  0  5003  0  0  exact  exact
+caf-f32.caf  44100  2  0  5003  0  0  exact  exact
+mka-s16.mka  48000  2  0  5003  0  0  estimated  exact
+mka-ac3-short.mka  44100  2  0  5003  0  0  estimated  lossy
+mka-s16-short.mka  48000  2  0  5003  0  0  estimated  exact
