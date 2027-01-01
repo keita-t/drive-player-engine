@@ -56,12 +56,23 @@ scripts/check.sh test docs      # 一部だけ。format、lint、test、model、
 | `test`（無作為な操作） | どんな操作と障害の列でも、`snapshot` の位置が、聞こえている frame と一致する | `crates/engine/src/studio/chaos.rs` |
 | `test`（形式） | 全 fixture が、元の frame を過不足なく返す。seek の先が通しの再生と一致する。読み取りの失敗が終わりに見えない | `crates/ffmpeg/tests/formats.rs` |
 | `test`（全体） | 実際のスレッドと FFmpeg を通して、分けた二曲が元どおりにつながる | `crates/ffmpeg/tests/playback.rs` |
+| `test`（コマンド） | `dpe` がファイルを続けて書き出し、再生できないファイルは飛ばして先へ進む | `crates/cli/tests/render.rs` |
 | `test`（ライセンス） | link した FFmpeg が LGPL 2.1 以降である | `crates/ffmpeg/tests/license.rs` |
 | `model` | テープに触る三者の、あらゆる割り込み方で約束が守られる（[loom](https://github.com/tokio-rs/loom)） | `crates/engine/src/tape.rs` の `model` |
 | `format`、`lint` | `rustfmt` と `clippy` の指摘がない | — |
 | `docs` | Markdown のリンクと見出しが存在し、どの文書にも到達できる | `scripts/check_docs.py` |
 
 自動テストは音を鳴らさず、音声デバイスも要らない。実際のデバイスを通す確認は `dpe play` で行う。
+
+### カバレッジ
+
+```bash
+rustup component add llvm-tools     # 初回だけ
+scripts/coverage.sh
+```
+
+テストが通った行を数え、画面に一覧を、`target/coverage/lcov.info` に詳細を書く。テストとその道具、自動生成した宣言は数えない。
+`crates/cpal` は音声デバイスが要るため、テストは通らない。
 
 ### CI
 
@@ -73,7 +84,10 @@ scripts/check.sh test docs      # 一部だけ。format、lint、test、model、
 | Linux ARM64 | `test`、`model`。Android と同じ CPU の種類で確かめる |
 | Linux x86-64、対応する最も古い Rust | `test` |
 
-Rust の版は workflow で固定している。上げるときは、そこと `Cargo.toml` の `rust-version` を見直す。
+カバレッジは [coverage.yml](../../.github/workflows/coverage.yml) が測り、[Codecov](https://app.codecov.io/github/keita-t/drive-player-engine-core)
+へ送る。Codecov の判定は参考として表示するだけで、CI の成否には影響しない。送信には、リポジトリの secret `CODECOV_TOKEN` を使う。
+
+Rust の版は workflow で固定している。上げるときは、両方の workflow と `Cargo.toml` の `rust-version` を見直す。
 
 ## テスト用メディア
 
