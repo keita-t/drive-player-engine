@@ -84,7 +84,8 @@ Acceptance:
 
 Constraints:
 
-- 時計は[テープ](architecture/timeline.md)のままにする。音のない区間は無音をテープに書けば、映像も同じ時計で進められる。
+- 時計は[テープ](architecture/timeline.md)のままにする。音のない区間は無音をテープに書けば、映像も同じ時計で進められる
+  （[時刻だけが飛ぶ区間](#時刻だけが飛ぶ区間を無音として鳴らす)）。
 - Android では、電力のために端末の decoder（MediaCodec）と Surface への直接出力を前提とする。
 - 映像のギャップレス再生は求めない。
 
@@ -153,6 +154,31 @@ Status: 判断待ち（2027-01-01）
 Decision needed: DrivePlayer での実際の待ち時間と、packet の大きさが変わるファイルで位置のずれをどこまで許せるか
 Related: [seek](architecture/media.md#seek)
 Trace: [PR #3](https://github.com/keita-t/drive-player-engine-core/pull/3)
+
+### 時刻だけが飛ぶ区間を無音として鳴らす
+
+録音の中断などを、データを置かずに時刻の飛びだけで表すファイルでは、通しの再生は空白を詰め、seek は時刻に従う。このため、空白より後ろへの seek が
+空白の長さだけずれることがある（[時刻だけが飛ぶファイル](architecture/media.md#時刻だけが飛ぶファイル)）。Matroska、MP4、Ogg に共通する。
+
+通しの再生で空白の分だけ無音を鳴らせば、frame の番号が容れ物の時刻と一致する。途中を読まなくても、seek の先、全体の長さ、録音の時刻がそろう。
+映像を音声に合わせるときにも要る。「時刻の飛びには従わない」という[今の扱い](architecture/media.md#壊れたメディア)を変えることになる。
+
+判断すること:
+
+- 誤った時刻との見分け方。時刻が壊れたファイルで、長い無音が続かないようにする。無音にする長さの上限と、それを超えたときの扱いを決める。
+- データが壊れて飛ばした区間も、無音で埋めるか。今は詰めている。
+- 時刻が戻る場合の扱い。
+- 丸められた時刻の誤差を、空白と取り違えない条件。
+
+具体化するときの受け入れ条件:
+
+- 空白のある Matroska、MP4、Ogg で、seek の先の音と終わりが、通しの再生と一致する。空白が block の間隔の整数倍の場合と、そうでない場合を含む。
+- 空白のないファイルで、鳴る音と、seek の読み取りの量が変わらない。
+
+Status: 判断待ち（2027-01-01）
+Decision needed: 無音にする長さの上限と、壊れた区間の扱い
+Related: [壊れたメディア](architecture/media.md#壊れたメディア)
+Trace: [PR #3 のレビュー](https://github.com/keita-t/drive-player-engine-core/pull/3#discussion_r5116612829)
 
 ## Points of Concern
 
