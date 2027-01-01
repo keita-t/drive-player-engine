@@ -51,6 +51,9 @@ impl Decoder {
             // The decoder cuts an encoder's delay and padding off, and moves the timestamps by as much. It has to know
             // their unit for that.
             (*decoder.context).pkt_timebase = stream.time_base;
+            // Where AC-3 leaves something out the decoder puts in noise. This makes it the same noise whenever it is the same
+            // sound, and not another one after every seek. No other decoder has this option, and then nothing happens.
+            av_opt_set(decoder.context.cast(), c"cons_noisegen".as_ptr(), c"1".as_ptr(), AV_OPT_SEARCH_CHILDREN);
             check(avcodec_open2(decoder.context, codec, ptr::null_mut())).map_err(corrupt)?;
             Ok(decoder)
         }
@@ -92,10 +95,16 @@ impl Decoder {
     }
 
     /// Forgets everything decoded so far, for a stream that goes on elsewhere.
-    pub fn flush(&mut self) {
-        self.damaged = 0;
-        // SAFETY: the decoder is open.
-        unsafe { avcodec_flush_buffers(self.context) };
+    pub fn flush(&mut self, input: &Input) -> Result<(), MediaError> {
+        if input.codec().starts_with("amr_") {
+            // FFmpeg's decoders for AMR do not listen to that, and would go on with the voice from before.
+            *self = Self::new(input)?;
+        } else {
+            self.damaged = 0;
+            // SAFETY: the decoder is open.
+            unsafe { avcodec_flush_buffers(self.context) };
+        }
+        Ok(())
     }
 }
 

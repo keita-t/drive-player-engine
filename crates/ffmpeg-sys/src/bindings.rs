@@ -2089,4 +2089,10 @@ unsafe extern "C" {
         flags: ::core::ffi::c_int,
     ) -> ::core::ffi::c_int;
     pub fn avformat_close_input(s: *mut *mut AVFormatContext);
+    pub fn av_opt_set(
+        obj: *mut ::core::ffi::c_void,
+        name: *const ::core::ffi::c_char,
+        val: *const ::core::ffi::c_char,
+        search_flags: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
 }

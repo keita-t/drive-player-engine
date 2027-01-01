@@ -105,15 +105,15 @@ Constraints:
 
 Status: 未着手
 
-### 遠隔の MP3 で、離れた位置へ速く移動する
+### 時刻の索引がない遠隔のファイルで、離れた位置へ速く移動する
 
-MP3 の seek は、移動先までのバイトをすべて読んで位置を数える（[デコード](architecture/media.md#seek)）。遠隔の長い MP3 では、初めて先の方へ
-移動するときに待ち時間が長い。
+MP3、MP2、ADTS、単体の AC-3 / E-AC-3 / AMR の seek は、移動先までのバイトをすべて読んで位置を数える（[デコード](architecture/media.md#seek)）。
+遠隔の長いファイルでは、初めて先の方へ移動するときに待ち時間が長い。
 
 Acceptance:
 
-- [ ] CBR の MP3 で、途中を読まずに正確な位置へ移動する
-- [ ] VBR の MP3 で、位置の正確さを落とさない、または推定であることを `Snapshot` から判別できる
+- [ ] CBR の MP3 と、packet の長さが一定の AC-3 / AMR で、途中を読まずに正確な位置へ移動する
+- [ ] VBR の MP3 と ADTS で、位置の正確さを落とさない、または推定であることを `Snapshot` から判別できる
 
 Status: 未着手
 
@@ -195,14 +195,18 @@ Related: [失敗](architecture/playback.md#失敗)
 Status: 追跡中（2027-01-01）
 Related: [seek](architecture/playback.md#seek)
 
-### HE-AAC と、Apple 製エンコーダーの M4A を確かめていない
+### 作る道具がなく、実物で確かめていない形式がある
 
-fixture の AAC は FFmpeg のエンコーダーによる AAC-LC だけである。HE-AAC（SBR / PS）と、`iTunSMPB` だけで前後の余分を述べる M4A は、
-FFmpeg の対応に依存しており、frame の数が元と一致するかを確かめていない。この環境には、それらを作れるエンコーダーがない。
+fixture は FFmpeg と、FFmpeg から使えるエンコーダーで作っている。CAF の AAC と Opus は FFmpeg が書けないため、仕様に沿って
+`fixtures/generate.py` が書く。次のものは FFmpeg の対応に依存しており、frame の数と位置が元と一致するかを確かめていない。
 
 確認事項:
 
-- [ ] HE-AAC v1 / v2 の M4A で、長さ、継ぎ目、seek の先が正しい
-- [ ] iTunes または `afconvert` で作った M4A で、継ぎ目に隙間がない
+- [ ] HE-AAC v1 / v2 と xHE-AAC で、長さ、継ぎ目、seek の先が正しい
+- [ ] iTunes または `afconvert` で作った M4A、CAF、AIFC で、継ぎ目に隙間がない
+- [ ] MP1、DTS-HD、Dolby Atmos を含む E-AC-3 と TrueHD が鳴り、seek の先が正しい
+- [ ] Android の端末で録音した 3GP が鳴る
 
+マーク: *実物のファイルの入手待ち（2027-01-01）*
 Status: 追跡中
+Related: [対応形式](architecture/media.md#対応形式)

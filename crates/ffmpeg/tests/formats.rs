@@ -5,7 +5,7 @@ mod common;
 use std::{fs, io, sync::Arc};
 
 use common::{Accuracy, BrokenOff, cleanness, fixtures, largest_difference, open, read_all};
-use drive_player_engine::{ByteOrigin, Length, LocalFile, MediaError, PcmBlock, Speaker};
+use drive_player_engine::{Length, MediaError, PcmBlock, Speaker};
 
 /// A little more than half a step of 16 and of 8 bits.
 const HALF_A_STEP_OF_16_BITS: f32 = 0.55 / 32_768.0;
@@ -17,20 +17,40 @@ fn every_format_gives_back_the_frames_that_went_in_and_no_others() {
         let mut reader = fixture.open();
         let info = reader.info().clone();
         assert_eq!(info.sample_rate, fixture.rate, "{}", fixture.file);
-        assert_eq!(info.speakers, [Speaker::FrontLeft, Speaker::FrontRight], "{}", fixture.file);
-        assert_eq!(info.length, Length::Exact(fixture.frames), "{}", fixture.file);
+        let speakers: &[_] =
+            if fixture.channels == 2 { &[Speaker::FrontLeft, Speaker::FrontRight] } else { &[Speaker::FrontCenter] };
+        assert_eq!(info.speakers, speakers, "{}", fixture.file);
+        match info.length {
+            Length::Exact(length) if fixture.states_length => assert_eq!(length, fixture.length(), "{}", fixture.file),
+            // Two blocks at most: one may not count in full, and one may be there for the delay alone.
+            Length::Estimated(length) if !fixture.states_length => {
+                assert!(length.abs_diff(fixture.length()) < 2 * 1_152, "{}: {length} frames", fixture.file)
+            }
+            other => panic!("{}: {other:?}", fixture.file),
+        }
 
         let samples = read_all(&mut *reader).unwrap();
         let signal = fixture.signal();
-        assert_eq!(samples.len() as u64 / 2, fixture.frames, "{}", fixture.file);
-        let worst = largest_difference(&samples, &signal);
+        assert_eq!(samples.len() / fixture.channels, fixture.length() as usize, "{}", fixture.file);
+        // What belongs to the signal if that is taken to begin `lead` frames into the media.
+        let from = |lead: u64| &samples[lead as usize * fixture.channels..][..signal.len()];
+        let (samples, lead) = (from(fixture.lead), fixture.lead);
         match fixture.accuracy {
-            Accuracy::Exact => assert!(worst <= HALF_A_STEP_OF_16_BITS, "{}: off by {worst}", fixture.file),
-            Accuracy::Coarse => assert!(worst <= HALF_A_STEP_OF_8_BITS, "{}: off by {worst}", fixture.file),
+            Accuracy::Exact | Accuracy::Coarse => {
+                let worst = largest_difference(samples, &signal);
+                let half_a_step =
+                    if fixture.accuracy == Accuracy::Exact { HALF_A_STEP_OF_16_BITS } else { HALF_A_STEP_OF_8_BITS };
+                assert!(worst <= half_a_step, "{}: off by {worst}", fixture.file);
+            }
             // One frame out of place alone would bring this below 20 dB.
-            Accuracy::Lossy => {
-                let cleanness = cleanness(&samples, &signal);
+            Accuracy::Lossy | Accuracy::Noisy => {
+                let cleanness = cleanness(samples, &signal);
                 assert!(cleanness > 25.0, "{}: only {cleanness:.1} dB clean", fixture.file);
+            }
+            Accuracy::Speech => {
+                let [before, there, after] = [lead - 1, lead, lead + 1].map(|lead| cleanness(from(lead), &signal));
+                assert!(there > 3.5, "{}: only {there:.1} dB clean", fixture.file);
+                assert!(there > before.max(after) + 2.0, "{}: {before:.1}, {there:.1}, {after:.1} dB", fixture.file);
             }
         }
     }
@@ -41,7 +61,8 @@ fn a_seek_gives_the_same_frames_as_playing_up_to_there() {
     for fixture in fixtures() {
         let all = read_all(&mut *fixture.open()).unwrap();
         let mut reader = fixture.open();
-        let end = fixture.frames;
+        let end = fixture.length();
+        let tolerance = if fixture.accuracy == Accuracy::Noisy { 5e-3 } else { 1e-5 };
         // Back and forth, and each time after having read to the end, so that no target profits from the one before.
         let all_over = (1..16).map(|part| end - end * part / 16 - part);
         let near_the_end = (1..8).map(|part| end - part * 101);
@@ -49,10 +70,10 @@ fn a_seek_gives_the_same_frames_as_playing_up_to_there() {
             let at = reader.seek(target).unwrap_or_else(|error| panic!("{} to frame {target}: {error}", fixture.file));
             assert_eq!(at, target, "{}", fixture.file);
             let rest = read_all(&mut *reader).unwrap_or_else(|error| panic!("{}: {error}", fixture.file));
-            let expected = &all[target as usize * 2..];
+            let expected = &all[target as usize * fixture.channels..];
             assert_eq!(rest.len(), expected.len(), "{} from frame {target}", fixture.file);
             let worst = largest_difference(&rest, expected);
-            assert!(worst < 1e-5, "{} from frame {target}: off by {worst}", fixture.file);
+            assert!(worst < tolerance, "{} from frame {target}: off by {worst}", fixture.file);
         }
     }
 }
@@ -61,13 +82,16 @@ fn a_seek_gives_the_same_frames_as_playing_up_to_there() {
 fn past_the_end_there_is_nothing() {
     for fixture in fixtures() {
         let mut reader = fixture.open();
-        for target in [fixture.frames, fixture.frames + 100_000] {
+        let end = fixture.length();
+        // Where the length is an estimate this is one way to find out.
+        for target in [end, end + 1, end + 5_000, end + 1_000_000] {
             let at = reader.seek(target).unwrap_or_else(|error| panic!("{} to frame {target}: {error}", fixture.file));
-            assert_eq!(at, fixture.frames, "{} to frame {target}", fixture.file);
+            assert_eq!(at, end, "{} to frame {target}", fixture.file);
             assert!(!reader.read(&mut PcmBlock::default()).unwrap(), "{} at frame {target}", fixture.file);
         }
         reader.seek(0).unwrap();
-        assert_eq!(read_all(&mut *reader).unwrap().len() as u64, fixture.frames * 2, "{} again", fixture.file);
+        let again = read_all(&mut *reader).unwrap().len() / fixture.channels;
+        assert_eq!(again, end as usize, "{} again", fixture.file);
     }
 }
 
@@ -105,33 +129,15 @@ fn a_damaged_stretch_is_passed_over() {
         }
         let readable = size as u64;
         let mut reader = open(Arc::new(BrokenOff { bytes, readable })).unwrap();
-        let heard = read_all(&mut *reader).unwrap().len() as u64 / 2;
+        let heard = (read_all(&mut *reader).unwrap().len() / fixture.channels) as u64;
         // The files are so short that a tenth of one can spoil a few blocks of a tenth of a second each.
-        let plausible = fixture.frames / 4..=fixture.frames + 4 * 1_152;
+        let plausible = fixture.length() / 4..=fixture.length() + 4 * 1_152;
         assert!(plausible.contains(&heard), "{}: {heard} frames", fixture.file);
-        for target in [fixture.frames / 2, fixture.frames * 9 / 10, 0] {
+        for target in [fixture.length() / 2, fixture.length() * 9 / 10, 0] {
             reader.seek(target).unwrap_or_else(|error| panic!("{} to frame {target}: {error}", fixture.file));
             read_all(&mut *reader).unwrap();
         }
     }
-}
-
-#[test]
-fn a_length_that_nothing_states_is_an_estimate() {
-    let mut reader = open(LocalFile(common::directory().join("bare.mp3")).source()).unwrap();
-    let Length::Estimated(estimate) = reader.info().length else { panic!("{:?}", reader.info().length) };
-    let frames = read_all(&mut *reader).unwrap().len() as u64 / 2;
-    // What the encoder added is in it: there is no telling how much that is.
-    assert!((30_011..30_011 + 4 * 1_152).contains(&frames), "{frames} frames");
-    assert!(estimate.abs_diff(frames) < 2 * 1_152, "{estimate} instead of {frames}");
-
-    // Going past the end is one way to find out.
-    for past in [1, 5_000, 1_000_000] {
-        assert_eq!(reader.seek(frames + past).unwrap(), frames, "{past} frames past the end");
-        assert!(!reader.read(&mut PcmBlock::default()).unwrap());
-    }
-    assert_eq!(reader.seek(frames / 2).unwrap(), frames / 2);
-    assert_eq!(read_all(&mut *reader).unwrap().len() as u64 / 2, frames - frames / 2);
 }
 
 #[test]

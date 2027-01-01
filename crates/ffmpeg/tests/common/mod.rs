@@ -15,6 +15,10 @@ pub enum Accuracy {
     Coarse,
     /// As a good lossy codec is.
     Lossy,
+    /// As `Lossy`, but for what the decoder itself has to guess. It guesses differently after a seek.
+    Noisy,
+    /// As a codec for speech is, which makes something of its own out of anything else. Where its frames belong can be seen.
+    Speech,
 }
 
 /// One file of `fixtures/`, as `manifest.txt` describes it.
@@ -22,9 +26,16 @@ pub enum Accuracy {
 pub struct Fixture {
     pub file: String,
     pub rate: u32,
+    pub channels: usize,
     /// Where in the signal it begins.
     pub first: u64,
+    /// How much of the signal it holds.
     pub frames: u64,
+    /// What an encoder put before and after that without the file telling, so that it is played.
+    pub lead: u64,
+    pub tail: u64,
+    /// Whether the file states its length to the frame.
+    pub states_length: bool,
     pub accuracy: Accuracy,
 }
 
@@ -38,16 +49,27 @@ pub fn fixtures() -> Vec<Fixture> {
         .lines()
         .filter(|line| !line.starts_with('#'))
         .map(|line| {
-            let [file, rate, first, frames, accuracy] = line.split_whitespace().collect::<Vec<_>>().try_into().unwrap();
+            let [file, rate, channels, first, frames, lead, tail, length, accuracy] =
+                line.split_whitespace().collect::<Vec<_>>().try_into().unwrap();
             Fixture {
                 file: file.to_owned(),
                 rate: rate.parse().unwrap(),
+                channels: channels.parse().unwrap(),
                 first: first.parse().unwrap(),
                 frames: frames.parse().unwrap(),
+                lead: lead.parse().unwrap(),
+                tail: tail.parse().unwrap(),
+                states_length: match length {
+                    "exact" => true,
+                    "estimated" => false,
+                    other => panic!("unknown length {other}"),
+                },
                 accuracy: match accuracy {
                     "exact" => Accuracy::Exact,
                     "coarse" => Accuracy::Coarse,
                     "lossy" => Accuracy::Lossy,
+                    "noisy" => Accuracy::Noisy,
+                    "speech" => Accuracy::Speech,
                     other => panic!("unknown accuracy {other}"),
                 },
             }
@@ -64,9 +86,15 @@ impl Fixture {
         open(self.origin().source()).unwrap_or_else(|error| panic!("{}: {error}", self.file))
     }
 
+    /// How many frames are played.
+    pub fn length(&self) -> u64 {
+        self.lead + self.frames + self.tail
+    }
+
     /// The signal where this fixture has it.
     pub fn signal(&self) -> Vec<f32> {
-        signal(self.rate, self.first, self.frames)
+        let stereo = signal(self.rate, self.first, self.frames);
+        if self.channels == 2 { stereo } else { stereo.chunks(2).map(|frame| (frame[0] + frame[1]) / 2.0).collect() }
     }
 }
 

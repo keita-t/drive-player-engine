@@ -114,9 +114,11 @@ Rust の版は workflow で固定している。上げるときは、両方の w
 
 ## テスト用メディア
 
-`fixtures/` のファイルは、数式で決まる一つの信号を途中で二つに分け、各形式にしたものである。`-long` の付くものは、page の区切りが seek に
-影響する Ogg のために、二つに分けずに長くしてある。テストは同じ数式から期待値を計算する。
-作り直すには、`libmp3lame`、`libvorbis`、`libopus` を含む、エンジンと同じ版の `ffmpeg` コマンドを用意して、次を実行する。
+`fixtures/` のファイルは、数式で決まる一つの信号を各形式にしたものである。`-a` と `-b` の付くものは、信号を途中で二つに分けてあり、続けて再生
+すると元に戻る。`-long` の付くものは、page の区切りが seek に影響する Ogg のために長くしてある。`bare` は、前後の余分を述べる情報のないものである。
+テストは同じ数式から期待値を計算する。
+作り直すには、`libmp3lame`、`libvorbis`、`libopus`、`libopencore-amrnb`、`libvo-amrwbenc` を含む、エンジンと同じ版の `ffmpeg` コマンドを用意して、
+次を実行する。
 
 ```bash
 fixtures/generate.py
@@ -126,17 +128,20 @@ Ubuntu の package の `ffmpeg` は古く、作ったファイルがテストに
 ビルドする。
 
 ```bash
-sudo apt-get update && sudo apt-get install -y libmp3lame-dev libvorbis-dev libopus-dev
+sudo apt-get update && sudo apt-get install -y libmp3lame-dev libvorbis-dev libopus-dev libopencore-amrnb-dev libvo-amrwbenc-dev
 mkdir -p ~/build/ffmpeg-program && cd ~/build/ffmpeg-program
 ../ffmpeg/src/ffmpeg-*/configure --disable-everything --disable-autodetect --disable-doc --disable-ffplay --disable-ffprobe \
-    --enable-libmp3lame --enable-libvorbis --enable-libopus --enable-protocol=file,pipe,fd --enable-filter=aresample,aformat,anull \
-    --enable-demuxer='pcm*' --enable-decoder='pcm*' --enable-muxer=wav,flac,ipod,mp3,ogg,oga,opus \
-    --enable-encoder='pcm*,flac,alac,aac,libmp3lame,libvorbis,libopus'
+    --enable-version3 --enable-lib{mp3lame,vorbis,opus,opencore-amrnb,vo-amrwbenc} \
+    --enable-protocol=file,pipe,fd --enable-filter=aresample,aformat,anull --enable-demuxer='pcm*' --enable-decoder='pcm*' \
+    --enable-muxer=wav,aiff,caf,flac,ipod,mp4,tgp,matroska,matroska_audio,webm,ogg,oga,opus,mp3,mp2,adts,ac3,eac3,amr \
+    --enable-encoder='pcm*,adpcm_ima_wav,adpcm_ima_qt,flac,alac,aac,ac3,eac3,dca,truehd,mp2' \
+    --enable-encoder=libmp3lame,libvorbis,libopus,libopencore_amrnb,libvo_amrwbenc
 make -j"$(nproc)" ffmpeg
 cd - && PATH="$HOME/build/ffmpeg-program:$PATH" fixtures/generate.py
 ```
 
-`ffmpeg` コマンドは生成に使うだけで、エンジンには含まれない。形式を加える手順は[デコード](../architecture/media.md#形式を追加する)を参照する。
+`ffmpeg` コマンドは生成に使うだけで、エンジンには含まれない。`--enable-version3` は AMR のエンコーダーに要るもので、エンジンが使う FFmpeg には
+付けない。エンコーダーのライブラリの版が違うと、MP3、Opus、AAC のファイルの内容は元と一致しないが、テストには影響しない。形式を加える手順は[デコード](../architecture/media.md#形式を追加する)を参照する。
 
 ## FFmpeg の版を上げる
 

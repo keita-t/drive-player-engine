@@ -208,6 +208,14 @@ impl Input {
     pub fn seek(&mut self, timestamp: i64) -> Result<(), MediaError> {
         // There is nothing before the first packet, and some demuxers refuse to look for it.
         let timestamp = timestamp.max(self.beginning.unwrap_or(i64::MIN));
+        if self.container() == "caf" && timestamp < 0 {
+            // FFmpeg's demuxer for CAF goes back to the first frame that is heard, and not to the encoder's delay before it,
+            // without which that frame does not come out right. Only a demuxer that was just opened begins there.
+            // SAFETY: the cursor lives as long as `self`, and FFmpeg uses it only during the calls to it.
+            let (bytes, size) = unsafe { ((*self.cursor).bytes.clone(), (*self.cursor).size) };
+            *self = Self::open(bytes, size)?;
+            return Ok(());
+        }
         if self.container() == "ogg" {
             // Only some packets of a page state their time. FFmpeg fills in the others, and after a seek it may begin with the
             // time of one and the bytes of another.

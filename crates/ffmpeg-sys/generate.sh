@@ -31,6 +31,7 @@ functions=(
     # libavutil
     avutil_version av_frame_alloc av_frame_free av_frame_unref av_malloc av_free av_strerror
     av_rescale_q av_channel_layout_channel_from_index av_channel_layout_default av_log_set_level
+    av_opt_set
 )
 # Enumerations of hundreds of values that the engine only passes along.
 passed_along=(AVCodecID AVPixelFormat)

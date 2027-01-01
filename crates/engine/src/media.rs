@@ -81,7 +81,7 @@ pub enum Speaker {
 pub enum Length {
     /// Stated by the media, or counted.
     Exact(u64),
-    /// Derived from the size and the bit rate. It can be off by seconds.
+    /// Rounded by the media, or derived from the size and the bit rate. The latter can be off by seconds.
     Estimated(u64),
     /// Not known before it has been played through.
     Unknown,

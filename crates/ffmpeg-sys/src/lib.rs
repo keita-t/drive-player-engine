@@ -14,6 +14,9 @@ use std::os::raw::c_int;
 /// The timestamp of something that has none.
 pub const AV_NOPTS_VALUE: i64 = i64::MIN;
 
+/// The unit of the times of a format context as a whole, in parts of a second.
+pub const AV_TIME_BASE: u64 = 1_000_000;
+
 /// To [`av_log_set_level`]: nothing is written anywhere.
 pub const AV_LOG_QUIET: c_int = -8;
 
@@ -21,6 +24,9 @@ pub const AV_LOG_QUIET: c_int = -8;
 pub const AVSEEK_SIZE: c_int = 0x10000;
 /// For a format context: give only the timestamps the container states.
 pub const AVFMT_FLAG_NOFILLIN: c_int = 0x0010;
+
+/// To [`av_opt_set`]: the option may be one of the codec's own.
+pub const AV_OPT_SEARCH_CHILDREN: c_int = 1;
 
 /// An error code made of four characters.
 const fn error_tag(tag: [u8; 4]) -> c_int {
