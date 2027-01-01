@@ -78,7 +78,8 @@ fn a_seek_gives_the_same_frames_as_playing_up_to_there() {
         // Back and forth, and each time after having read to the end, so that no target profits from the one before.
         let all_over = (1..16).map(|part| end - end * part / 16 - part);
         let near_the_end = (1..8).map(|part| end - part * 101);
-        for target in [end / 2, 0, end - 1, 1, 1_152].into_iter().chain(all_over).chain(near_the_end) {
+        let others = [end / 2, 0, end - 1, 1, 1_152, 3_000.min(end - 1)];
+        for target in others.into_iter().chain(all_over).chain(near_the_end) {
             let at = reader.seek(target).unwrap_or_else(|error| panic!("{} to frame {target}: {error}", fixture.file));
             assert_eq!(at, target, "{}", fixture.file);
             let rest = read_all(&mut *reader).unwrap_or_else(|error| panic!("{}: {error}", fixture.file));
@@ -159,6 +160,38 @@ fn a_damaged_stretch_is_passed_over() {
     }
 }
 
+/// Where a block ends before its time, as where two files were put together, the later ones are not where they would be.
+#[test]
+fn a_seek_goes_to_the_right_frame_after_a_shorter_block() {
+    let fixture = fixtures().into_iter().find(|fixture| fixture.file == "mka-s16.mka").unwrap();
+    let mut bytes = fs::read(common::directory().join(&fixture.file)).unwrap();
+    // A block of Matroska is an identifier, its size in two bytes, the track, a timestamp of two bytes, and one more byte.
+    let blocks: Vec<_> = (0..bytes.len() - 4).filter(|at| bytes[*at..][..4] == [0xa3, 0x44, 0x04, 0x81]).collect();
+    assert_eq!(blocks.len() as u64, fixture.frames / 256, "one for each but the last, which is shorter");
+    const SHORTER: usize = 100;
+    let (size, left_over) = (1_028 - 4 * SHORTER as u16, 4 * SHORTER as u16 - 3);
+    let end = blocks[8] + 3 + usize::from(size);
+    bytes[blocks[8] + 1..][..2].copy_from_slice(&(0x4000 | size).to_be_bytes());
+    bytes[end] = 0xec; // What follows is void.
+    bytes[end + 1..][..2].copy_from_slice(&(0x4000 | left_over).to_be_bytes());
+    for (block, at) in blocks.iter().enumerate().skip(9) {
+        let milliseconds = (block * 256 - SHORTER + 24) / 48;
+        bytes[at + 4..][..2].copy_from_slice(&(milliseconds as u16).to_be_bytes());
+    }
+
+    let readable = bytes.len() as u64;
+    let mut reader = open(Arc::new(BrokenOff { bytes, readable })).unwrap();
+    let all = read_all(&mut *reader).unwrap();
+    let end = all.len() as u64 / 2;
+    assert_eq!(end, fixture.frames - SHORTER as u64);
+    for target in [end / 2, 0, 3_000, 1_000, 2_900, end - 1] {
+        assert_eq!(reader.seek(target).unwrap(), target);
+        assert!(read_all(&mut *reader).unwrap() == all[target as usize * 2..], "from frame {target}");
+    }
+    assert_eq!(reader.seek(end + 1).unwrap(), end);
+    assert!(!reader.read(&mut PcmBlock::default()).unwrap());
+}
+
 /// Where timestamps say nothing, the frames before a target are counted from the beginning.
 #[test]
 fn a_seek_does_not_need_timestamps_to_be_right() {
@@ -196,17 +229,24 @@ fn a_media_does_not_have_to_begin_at_zero() {
     }
 }
 
+/// A length that could as well be another one is not stated.
 #[test]
-fn the_length_of_another_stream_is_not_taken_for_this_one() {
-    let mut bytes = fs::read(common::directory().join("mka-two.mka")).unwrap();
-    let tags: Vec<_> = bytes.windows(8).enumerate().filter(|(_, tag)| tag == b"DURATION").map(|(at, _)| at).collect();
-    assert_eq!(tags.len(), 2, "one for each stream");
-    for at in tags {
-        bytes[at] = b'X';
+fn what_does_not_tell_the_length_is_not_taken_for_it() {
+    // Where there are two streams, a tag has the length of each. Who wrote it tells whether it is that or the end, which is
+    // not the same where a stream begins late.
+    for (file, text, is_known) in
+        [("mka-two.mka", "DURATION", false), ("mka-two.mka", "Lavf", true), ("mka-late.mka", "Lavf", false)]
+    {
+        let mut bytes = fs::read(common::directory().join(file)).unwrap();
+        let places: Vec<_> = (0..bytes.len() - 8).filter(|at| bytes[*at..].starts_with(text.as_bytes())).collect();
+        assert_eq!(places.len(), 2, "{text} in {file}");
+        for at in places {
+            bytes[at] = b'X';
+        }
+        let readable = bytes.len() as u64;
+        let reader = open(Arc::new(BrokenOff { bytes, readable })).unwrap();
+        assert_eq!(reader.info().length != Length::Unknown, is_known, "{file} without {text}");
     }
-    let readable = bytes.len() as u64;
-    let reader = open(Arc::new(BrokenOff { bytes, readable })).unwrap();
-    assert_eq!(reader.info().length, Length::Unknown, "nothing tells it");
 }
 
 #[test]

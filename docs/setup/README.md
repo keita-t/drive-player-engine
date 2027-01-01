@@ -133,7 +133,7 @@ sudo apt-get update && sudo apt-get install -y mkvtoolnix \
 mkdir -p ~/build/ffmpeg-program && cd ~/build/ffmpeg-program
 ../ffmpeg/src/ffmpeg-*/configure --disable-everything --disable-autodetect --disable-doc --disable-ffplay --disable-ffprobe \
     --enable-version3 --enable-lib{mp3lame,vorbis,opus,opencore-amrnb,vo-amrwbenc} \
-    --enable-protocol=file,pipe,fd --enable-filter=aresample,aformat,anull,asetnsamples --enable-demuxer='pcm*' --enable-decoder='pcm*' \
+    --enable-protocol=file,pipe,fd --enable-filter=aresample,aformat,anull,asetnsamples,asetpts --enable-demuxer='pcm*' --enable-decoder='pcm*' \
     --enable-muxer=wav,aiff,caf,flac,ipod,mp4,tgp,matroska,matroska_audio,webm,ogg,oga,opus,mp3,mp2,adts,ac3,eac3,amr \
     --enable-encoder='pcm*,adpcm_ima_wav,adpcm_ima_qt,flac,alac,aac,ac3,eac3,dca,truehd,mp2' \
     --enable-encoder=libmp3lame,libvorbis,libopus,libopencore_amrnb,libvo_amrwbenc

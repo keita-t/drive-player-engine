@@ -65,7 +65,11 @@ impl FfmpegReader {
 
         let stream = input.stream();
         // Where nothing states when a stream starts, it is with the first sound, but what comes before zero is the encoder's.
-        let origin = if stream.start_time == AV_NOPTS_VALUE { first.pts.max(0) } else { stream.start_time };
+        let origin = match stream.start_time {
+            AV_NOPTS_VALUE if first.pts == AV_NOPTS_VALUE => input.beginning().unwrap_or(0).max(0),
+            AV_NOPTS_VALUE => first.pts.max(0),
+            start => start,
+        };
         let numbering = Numbering::new(origin, stream.time_base, sample_rate);
         // Usually the decoder has already cut off an encoder's delay, on the demuxer's word.
         let delay = -numbering.frame_at(first.pts).unwrap_or(0);
@@ -215,8 +219,8 @@ impl FfmpegReader {
         let mut run = Run::default();
         let first = loop {
             let Some((timestamp, frames)) = self.look_ahead()? else {
-                // At the beginning it is known without.
-                break (from <= 0 && run.frames > 0).then_some(0);
+                // At the beginning it is known without them, unless they are only too few to tell.
+                break (from <= 0 && run.frames > 0 && !self.numbering.is_rounded()).then_some(0);
             };
             if from <= 0
                 && run.frames == 0
@@ -300,7 +304,7 @@ fn length(input: &Input, numbering: &Numbering, sample_rate: u32) -> Length {
     if input.is_matroska() || stream.duration < 0 {
         // Matroska only states how long the longest stream is, and FFmpeg takes that for the length of each.
         return input
-            .seconds()
+            .seconds(numbering.start())
             .map_or(Length::Unknown, |seconds| Length::Estimated((seconds * f64::from(sample_rate)).round() as u64));
     }
     let mut frames = numbering.frames_in(stream.duration);

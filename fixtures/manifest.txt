@@ -32,6 +32,7 @@ caf-opus.caf  48000  2  0  32687  0  0  exact  lossy
 mka-aac.mka  44100  2  0  30011  0  0  estimated  lossy
 mka-vorbis.mka  96000  2  0  60011  0  0  estimated  lossy
 mka-two.mka  44100  2  0  20480  0  0  estimated  exact
+mka-late.mka  44100  2  0  20480  0  0  estimated  exact
 mka-ac3.mka  44100  2  0  30011  0  0  estimated  lossy
 mka-truehd.mka  44100  2  0  30011  0  0  estimated  exact
 mp4-eac3.mp4  48000  2  0  32687  0  0  exact  lossy
@@ -69,5 +70,6 @@ caf-ima4.caf  44100  2  0  5003  0  0  exact  noisy
 caf-s16.caf  44100  2  0  5003  0  0  exact  exact
 caf-s24.caf  44100  2  0  5003  0  0  exact  exact
 caf-f32.caf  44100  2  0  5003  0  0  exact  exact
-mka-s16.mka  44100  2  0  5003  0  0  estimated  exact
+mka-s16.mka  48000  2  0  5003  0  0  estimated  exact
+mka-ac3-short.mka  44100  2  0  5003  0  0  estimated  lossy
 mka-s16-short.mka  48000  2  0  5003  0  0  estimated  exact

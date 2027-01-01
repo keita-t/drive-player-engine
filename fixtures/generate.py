@@ -124,6 +124,16 @@ SINGLES = [
         tail=5 * 4_096 - 30_011,
         length="estimated",
     ),
+    # Here the first one begins twelve seconds after the other.
+    Format(
+        "mka-late",
+        "mka",
+        44_100,
+        "exact",
+        ["-map", "0:a", "-map", "0:a", "-filter:a:0", "asetpts=PTS+12/TB", "-frames:a:0", "5", *FLAC, *MATROSKA],
+        tail=5 * 4_096 - 30_011,
+        length="estimated",
+    ),
     Format("mka-ac3", "mka", 44_100, "lossy", [*AC3, *MATROSKA], length="estimated"),
     # At this rate its blocks are shorter than a millisecond.
     Format(
@@ -186,7 +196,9 @@ SAMPLES = [
     Format("caf-s16", "caf", 44_100, "exact", ["-c:a", "pcm_s16le"]),
     Format("caf-s24", "caf", 44_100, "exact", ["-c:a", "pcm_s24be"]),
     Format("caf-f32", "caf", 44_100, "exact", ["-c:a", "pcm_f32le"]),
-    Format("mka-s16", "mka", 44_100, "exact", ["-c:a", "pcm_s16le"], length="estimated"),
+    Format("mka-s16", "mka", 48_000, "exact", ["-af", "asetnsamples=n=256:p=0", "-c:a", "pcm_s16le"], length="estimated"),
+    # It ends before its timestamps have shown how they are rounded.
+    Format("mka-ac3-short", "mka", 44_100, "lossy", AC3, length="estimated"),
     # Two blocks each have the same timestamp.
     Format(
         "mka-s16-short",
@@ -268,8 +280,9 @@ def opus_in_caf(format, start, end):
 def mkvmerge(file, format, start, end):
     with tempfile.NamedTemporaryFile() as encoded:
         encode(encoded.name, format, start, end)
-        command = ["mkvmerge", "--quiet", "--no-date", "--deterministic", "0", "--output", str(HERE / file), encoded.name]
-        subprocess.run(command, check=True)
+        command = ["mkvmerge", "--quiet", "--no-date", "--deterministic", "0", "--output", str(HERE / file)]
+        # It states how long a stream is, and not when it ends as FFmpeg does, which only one that begins late can show.
+        subprocess.run([*command, "--sync", "0:12000", encoded.name], check=True)
 
 
 def write(file, format, start, end):

@@ -7,7 +7,11 @@
 //! A timestamp that is rounded to more than a frame does not say which one it means, and short blocks can even share one. But
 //! all timestamps of a media are rounded in the same way, and so none is off by a whole unit more than another. How far those
 //! of the first blocks are off is known, as the blocks can be counted. Further on, a run of blocks has to begin at the one
-//! frame that leaves its timestamps off by no more than theirs.
+//! frame that leaves its timestamps off by no more than theirs. If there is none, blocks do not follow each other as they did
+//! at first, as where two files were put together, and the frames have to be counted from the beginning.
+//!
+//! Nothing tells a run from another one that would have the very same timestamps. So blocks that are less than a unit from
+//! where they would be can be taken for those.
 
 use ffmpeg_sys::{AV_NOPTS_VALUE, AVRational, av_rescale_q};
 
@@ -30,6 +34,8 @@ struct Blocks {
     /// The frame at which the second one begins. All others begin a number of `step`s before or after it.
     second: i64,
     step: i64,
+    /// What the timestamps are rounded to, as [`Offsets`] are measured.
+    unit: i128,
     /// Those of their timestamps, as far as they are known.
     offsets: Option<Offsets>,
 }
@@ -111,37 +117,42 @@ impl Numbering {
     /// Sets out to learn how timestamps are rounded. The first block has the timestamp `first`, and the second one begins at the
     /// frame `second`.
     pub fn begin_learning(&mut self, first: i64, second: i64) {
-        self.blocks = Some(Blocks { first, second, step: 1, offsets: None });
+        self.blocks = Some(Blocks { first, second, step: 1, unit: self.unit(), offsets: None });
     }
 
     /// Learns from `run`, which begins with the second block, and that blocks begin a number of `step`s from each other. Says
-    /// whether that is enough to tell where any other run begins, if that is as long.
+    /// whether more blocks would not tell more.
     pub fn learn(&mut self, run: &Run, step: i64) -> bool {
         let (unit, frame) = (self.unit(), self.frame());
-        let Some(blocks) = &mut self.blocks else { return true };
+        // mkvmerge writes down in smaller units what it has read in milliseconds, which are then what counts.
+        let milliseconds = unit.max(frame * i128::from(self.frames.den) / 1_000);
+        let (Some(blocks), Some(offsets)) = (&mut self.blocks, run.offsets) else { return false };
         blocks.step = step;
-        blocks.offsets = run.offsets.map(|offsets| offsets.moved(-i128::from(blocks.second) * frame));
-        blocks.offsets.is_some_and(|offsets| offsets.width() >= unit - i128::from(step) * frame / 2)
+        blocks.unit = if offsets.width() < unit { unit } else { milliseconds };
+        blocks.offsets = Some(offsets.moved(-i128::from(blocks.second) * frame));
+        show_all(offsets, i128::from(step) * frame, milliseconds)
     }
 
     /// Where `run` begins.
     pub fn beginning(&self, run: &Run) -> Beginning {
         let Some(offsets) = run.offsets else { return Beginning::Unclear };
         let frame = self.frame();
-        let Some(Blocks { second, step, offsets: known, .. }) = self.blocks else {
+        let Some(Blocks { second, step, unit, offsets: known, .. }) = self.blocks else {
             return Beginning::At(divide(offsets.least, frame) as i64);
         };
-        let Some(known) = known.filter(|_| run.frames <= self.enough()) else { return Beginning::Unknown };
+        let Some(known) = known else { return Beginning::Unknown };
         let (second, step) = (i128::from(second) * frame, i128::from(step) * frame);
-        // How much all offsets differ if `run` begins that many steps after the second block.
-        let width = |steps: i128| known.and(offsets.moved(-second - steps * step)).width();
-        // Not every media keeps to that. Where blocks are long, there is no harm in a little more.
-        let fits = |steps| width(steps) < self.unit().max(step / 2);
+        // Whether timestamps were all rounded in the same way if `run` begins that many steps after the second block.
+        let fits = |steps: i128| known.and(offsets.moved(-second - steps * step)).width() < unit;
         let nearest = divide(offsets.least + offsets.most - known.least - known.most - 2 * second, 2 * step);
+        let is_enough = run.frames >= self.enough();
         match (fits(nearest - 1), fits(nearest), fits(nearest + 1)) {
-            (false, true, false) => Beginning::At(((second + nearest * step) / frame) as i64),
-            (_, true, _) => Beginning::Unclear,
-            _ => Beginning::Unknown,
+            (_, false, _) => Beginning::Unknown,
+            (false, _, false) if is_enough || show_all(offsets, step, unit) => {
+                Beginning::At(((second + nearest * step) / frame) as i64)
+            }
+            _ if is_enough => Beginning::Unknown,
+            _ => Beginning::Unclear,
         }
     }
 
@@ -151,10 +162,14 @@ impl Numbering {
         self.blocks.filter(|blocks| blocks.first == timestamp).map(|blocks| blocks.second - frames)
     }
 
-    /// How many frames are enough to show all ways in which the timestamps of blocks of the same length can be rounded, at the
-    /// usual rates and with units of up to a millisecond.
+    /// How many frames are enough to look at, if the timestamps do not show all there is before.
     pub fn enough(&self) -> i64 {
         2 * i64::from(self.frames.den)
+    }
+
+    /// The time of frame 0, in seconds.
+    pub fn start(&self) -> f64 {
+        self.origin as f64 * f64::from(self.timestamps.num) / f64::from(self.timestamps.den)
     }
 
     /// How many frames a span of the stream's time holds.
@@ -175,6 +190,19 @@ impl Numbering {
         (timestamp != AV_NOPTS_VALUE)
             .then(|| unsafe { av_rescale_q(timestamp.saturating_sub(self.origin), self.timestamps, self.frames) })
     }
+}
+
+/// Whether `offsets` are about as far apart as they can be for blocks that begin `step` after each other, with timestamps that
+/// are rounded to a `unit`.
+fn show_all(offsets: Offsets, step: i128, unit: i128) -> bool {
+    // The offsets of such blocks are this far from each other. For some lengths that is so little that it would take forever to
+    // see all of them.
+    let gap = greatest_common_divisor(step, unit).max(unit / 8);
+    offsets.width() >= unit - gap
+}
+
+fn greatest_common_divisor(a: i128, b: i128) -> i128 {
+    if b == 0 { a } else { greatest_common_divisor(b, a % b) }
 }
 
 /// `a / b`, rounded to the nearest whole number.
@@ -270,18 +298,56 @@ mod tests {
         }
     }
 
-    /// Some programs note when a block came in, and not where it belongs.
-    #[test]
-    fn long_blocks_are_told_from_each_other_even_by_bad_timestamps() {
-        let mut numbering = Numbering::new(0, MILLISECONDS, 48_000);
+    /// What [`Numbering`] makes of a media with these `timestamps`, whose blocks all have `step` frames but for the last ones.
+    fn learned(rate: u32, unit: AVRational, step: i64, timestamp: impl Fn(i64) -> i64) -> Numbering {
+        let mut numbering = Numbering::new(0, unit, rate);
+        numbering.begin_learning(timestamp(0), step);
         let mut run = Run::default();
-        numbering.append(&mut run, 22, 960);
-        numbering.begin_learning(0, 960);
-        assert!(numbering.learn(&run, 960));
-        for late in [0, 3, 7] {
-            let mut run = Run::default();
-            numbering.append(&mut run, 20 * 51 + late, 960);
-            assert_eq!(numbering.beginning(&run), Beginning::At(960 * 51), "{late} ms late");
+        while run.frames < numbering.enough() && !numbering.learn(&run, step) {
+            let next = step + run.frames;
+            numbering.append(&mut run, timestamp(next), step);
+        }
+        numbering
+    }
+
+    fn found(numbering: &Numbering, step: i64, timestamps: impl IntoIterator<Item = i64>) -> Beginning {
+        let mut run = Run::default();
+        for timestamp in timestamps {
+            numbering.append(&mut run, timestamp, step);
+            match numbering.beginning(&run) {
+                Beginning::Unclear => {}
+                found => return found,
+            }
+        }
+        Beginning::Unclear
+    }
+
+    /// As where two files were put together, the first of which ended within a block.
+    #[test]
+    fn blocks_that_were_moved_are_not_taken_for_others() {
+        let timestamp = |frame: i64| (frame + 24) / 48;
+        for step in [256, 1_024, 4_096] {
+            let numbering = learned(48_000, MILLISECONDS, step, timestamp);
+            let from = |begin: i64| (0..200).map(move |block| timestamp(begin + block * step));
+            assert_eq!(found(&numbering, step, from(70 * step)), Beginning::At(70 * step));
+            for moved in [16, 48, 100, step / 2, step - 128, step - 16] {
+                let begin = 70 * step + moved;
+                assert_eq!(found(&numbering, step, from(begin)), Beginning::Unknown, "{step}, moved by {moved}");
+            }
+        }
+    }
+
+    #[test]
+    fn timestamps_that_were_milliseconds_before_are_recognized() {
+        const NANOSECONDS: AVRational = AVRational { num: 10_415, den: 1_000_000_000 };
+        let milliseconds = |frame: i64| (frame + 48) / 96;
+        let finer = |frame: i64| (milliseconds(frame) * 1_000_000 + 5_207) / 10_415;
+        let exact = |frame: i64| (frame * 1_000_000_000 / 96_000 + 5_207) / 10_415;
+        for (timestamp, noticed) in [(&finer as &dyn Fn(i64) -> i64, 40), (&exact, 2)] {
+            let numbering = learned(96_000, NANOSECONDS, 4_096, timestamp);
+            let from = |begin: i64| (0..40).map(move |block| timestamp(begin + block * 4_096));
+            assert_eq!(found(&numbering, 4_096, from(409_600)), Beginning::At(409_600));
+            assert_eq!(found(&numbering, 4_096, from(409_600 + noticed)), Beginning::Unknown);
         }
     }
 

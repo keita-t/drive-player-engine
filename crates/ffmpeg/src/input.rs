@@ -185,9 +185,15 @@ impl Input {
         unsafe { CStr::from_ptr(avcodec_get_name((*self.stream().codecpar).codec_id)) }.to_string_lossy().into_owned()
     }
 
-    /// How long the audio is where the container only says how long all of it is together.
-    pub fn seconds(&self) -> Option<f64> {
-        let format = self.format();
+    /// The timestamp of the stream's first packet, if it was read and has one.
+    pub fn beginning(&self) -> Option<i64> {
+        self.beginning.filter(|timestamp| *timestamp != AV_NOPTS_VALUE)
+    }
+
+    /// How many seconds the audio has, where the container only says how long all of it is together. It begins `start` seconds
+    /// into the media.
+    pub fn seconds(&self, start: f64) -> Option<f64> {
+        let (format, stream) = (self.format(), self.stream());
         // SAFETY: as in `select_audio`.
         let streams = (0..format.nb_streams as usize).map(|index| unsafe { &**format.streams.add(index) });
         let goes_on = |stream: &AVStream| {
@@ -195,17 +201,26 @@ impl Input {
             let kind = unsafe { (*stream.codecpar).codec_type };
             kind != AVMEDIA_TYPE_ATTACHMENT && stream.disposition & AV_DISPOSITION_ATTACHED_PIC == 0
         };
-        if streams.filter(|stream| goes_on(stream)).count() == 1 {
-            return u64::try_from(format.duration).ok().map(|duration| duration as f64 / AV_TIME_BASE);
-        }
-        // The usual programs add a tag to every stream, with hours, minutes, and seconds to the nanosecond.
-        // SAFETY: the dictionary is the stream's own, and its values are strings that live as long.
-        let tag = unsafe {
-            let tag = av_dict_get(self.stream().metadata, c"DURATION".as_ptr(), ptr::null(), AV_DICT_IGNORE_SUFFIX);
-            CStr::from_ptr(tag.as_ref()?.value)
+        // SAFETY: both dictionaries belong to the context, which is open.
+        let tag = |key| unsafe { tag(stream.metadata, key) };
+        let stated = if streams.filter(|stream| goes_on(stream)).count() == 1 {
+            u64::try_from(format.duration).ok()? as f64 / AV_TIME_BASE
+        } else {
+            // The usual programs add a tag to every stream.
+            parse_time(tag(c"DURATION")?)?
         };
-        let parts = tag.to_str().ok()?.split(':').map(|part| part.parse::<f64>().ok().filter(|part| *part >= 0.0));
-        parts.collect::<Option<Vec<_>>>()?.into_iter().reduce(|larger, smaller| larger * 60.0 + smaller)
+        // FFmpeg states the time at which a stream ends, and mkvmerge, which also lists the tags it has added, how long it is.
+        // For most streams that is the same, as they begin with the media.
+        // SAFETY: as above.
+        let is_by_ffmpeg =
+            unsafe { self::tag(format.metadata, c"encoder") }.is_some_and(|name| name.starts_with("Lavf"));
+        let is_by_mkvmerge = tag(c"_STATISTICS_TAGS").is_some();
+        match (is_by_ffmpeg, is_by_mkvmerge) {
+            _ if start < 0.1 => Some(stated),
+            (true, false) => Some(stated - start).filter(|length| *length >= 0.0),
+            (false, true) => Some(stated),
+            _ => None,
+        }
     }
 
     /// Reads the next packet of the audio stream into `packet`, which holds none; `false` at the end.
@@ -271,6 +286,25 @@ impl Input {
     fn failure_or(&mut self, otherwise: impl FnOnce() -> MediaError) -> MediaError {
         self.take_failure().unwrap_or_else(otherwise)
     }
+}
+
+/// The value of a tag, of which the key may go on with a language.
+///
+/// # Safety
+///
+/// `tags` has to be valid, or null, for as long as the value is used.
+unsafe fn tag<'a>(tags: *const AVDictionary, key: &CStr) -> Option<&'a str> {
+    // SAFETY: entries and their values, which are strings, live as long as the dictionary.
+    unsafe {
+        let entry = av_dict_get(tags, key.as_ptr(), ptr::null(), AV_DICT_IGNORE_SUFFIX).as_ref()?;
+        CStr::from_ptr(entry.value).to_str().ok()
+    }
+}
+
+/// The seconds in a time of hours, minutes, and seconds, which may have a fraction.
+fn parse_time(time: &str) -> Option<f64> {
+    let parts = time.split(':').map(|part| part.parse().ok().filter(|part| *part >= 0.0));
+    parts.collect::<Option<Vec<f64>>>()?.into_iter().reduce(|larger, smaller| larger * 60.0 + smaller)
 }
 
 impl Drop for Input {
