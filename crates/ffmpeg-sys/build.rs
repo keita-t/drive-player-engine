@@ -2,8 +2,9 @@
 
 use std::{env, fs, path::Path, path::PathBuf};
 
-/// The libraries, in the order a linker wants them, with the major version src/bindings.rs describes.
-const LIBRARIES: [(&str, u32); 3] = [("avformat", 63), ("avcodec", 63), ("avutil", 61)];
+/// The libraries, in the order a linker wants them, with the major version they have to have: that src/bindings.rs describes,
+/// or, for libswresample, that libavcodec was built with. Only libavcodec uses that one, but GNU ld has to be shown it.
+const LIBRARIES: [(&str, u32); 4] = [("avformat", 63), ("avcodec", 63), ("swresample", 7), ("avutil", 61)];
 
 fn main() {
     let target = env::var("TARGET").unwrap();
