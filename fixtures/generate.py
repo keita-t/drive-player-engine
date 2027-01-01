@@ -22,10 +22,10 @@ HERE = pathlib.Path(__file__).resolve().parent
 TAU = 2 * math.pi
 
 # Where the halves begin and end, in frames at the rates that codecs know. What is only one file is the first half. Those for
-# speech are longer, as their decoders do not settle within a second.
+# speech are longer than the time their decoders are given to settle.
 CUTS = {
-    8_000: (0, 24_011, None),
-    16_000: (0, 48_011, None),
+    8_000: (0, 96_011, None),
+    16_000: (0, 192_011, None),
     44_100: (0, 30_011, 52_233),
     48_000: (0, 32_687, 56_901),
     96_000: (0, 60_011, None),

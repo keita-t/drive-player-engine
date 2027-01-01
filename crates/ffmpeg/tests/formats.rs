@@ -67,7 +67,14 @@ fn a_seek_gives_the_same_frames_as_playing_up_to_there() {
         let all = read_all(&mut *fixture.open()).unwrap();
         let mut reader = fixture.open();
         let end = fixture.length();
-        let tolerance = if fixture.accuracy == Accuracy::Noisy { 5e-3 } else { 1e-5 };
+        // The highest sounds of wideband speech are noise, which is another one after every seek.
+        let is_wideband = fixture.accuracy == Accuracy::Speech && fixture.rate == 16_000;
+        let tolerance = match fixture.accuracy {
+            Accuracy::Noisy => 5e-3,
+            Accuracy::Speech if is_wideband => 0.2,
+            Accuracy::Speech => 1e-4,
+            _ => 1e-5,
+        };
         // Back and forth, and each time after having read to the end, so that no target profits from the one before.
         let all_over = (1..16).map(|part| end - end * part / 16 - part);
         let near_the_end = (1..8).map(|part| end - part * 101);
@@ -79,6 +86,10 @@ fn a_seek_gives_the_same_frames_as_playing_up_to_there() {
             assert_eq!(rest.len(), expected.len(), "{} from frame {target}", fixture.file);
             let worst = largest_difference(&rest, expected);
             assert!(worst < tolerance, "{} from frame {target}: off by {worst}", fixture.file);
+            if is_wideband && rest.len() > fixture.rate as usize / 10 {
+                let cleanness = cleanness(&rest, expected);
+                assert!(cleanness > 20.0, "{} from frame {target}: only {cleanness:.1} dB clean", fixture.file);
+            }
         }
     }
 }

@@ -105,21 +105,25 @@ Constraints:
 
 Status: 未着手
 
-### 時刻の索引がない遠隔のファイルで、離れた位置へ速く移動する
+### CBR の MP3 で、途中を読まずに離れた位置へ移動する
 
-MP3、MP2、ADTS、単体の AC-3 / E-AC-3 / AMR の seek は、移動先までのバイトをすべて読んで位置を数える（[デコード](architecture/media.md#seek)）。
-遠隔の長いファイルでは、初めて先の方へ移動するときに待ち時間が長い。
+MP3 の seek は、移動先までのバイトをすべて読んで位置を数える（[デコード](architecture/media.md#seek)）。遠隔の長いファイルでは、初めて先の方へ
+移動するときに待ち時間が長い。5 分、128 kbps の MP3 で 80% の位置へ移動すると、3.8 MB を 58 回に分けて読む。1 時間なら約 46 MB になる。
+bit rate が一定（CBR）なら、移動先のバイトの位置を計算できる。
 
 Acceptance:
 
-- [ ] CBR の MP3 と、packet の長さが一定の AC-3 で、途中を読まずに正確な位置へ移動する
-- [ ] VBR の MP3 と ADTS で、位置の正確さを落とさない、または推定であることを `Snapshot` から判別できる
+- [ ] CBR の MP3 で、途中を読まずに、先頭から数えた場合と同じ frame へ移動する
+- [ ] CBR に見えて途中で bit rate が変わるファイルでも、誤った位置を返さない。計算と合わなければ、今のように数える
+- [ ] 読み取りの量と回数を、テストで固定する
 
 Constraints:
 
-- AMR は対象にしない。通しの再生と同じ音にするため、もともと先頭から復号する。
+- 位置の正確さを落とさない。VBR は[別の論点](#索引のない遠隔のファイルで速さと正確さのどちらを優先するか)とする。
 
-Status: 未着手
+Status: 未着手（2027-01-01）
+Related: [seek](architecture/media.md#seek)
+Trace: [PR #3](https://github.com/keita-t/drive-player-engine-core/pull/3)
 
 ## Unresolved Design Concerns
 
@@ -135,7 +139,23 @@ Related: [正本文書](architecture/README.md)
 Trace: `issue-or-change-id`
 -->
 
-現在、登録済みの論点はない。
+### 索引のない遠隔のファイルで、速さと正確さのどちらを優先するか
+
+VBR の MP3、MP2、ADTS、単体の AC-3 / E-AC-3 / AMR と、索引のない Matroska は、移動先までを読まなければ正確な位置が分からない。今は
+[正確さを選んでいる](RESOLVED.md)ため、遠隔のファイルでは、初めて先の方へ移動するときに転送を待つ。一度読んだ範囲への移動は速い。
+
+選択肢:
+
+- 今のまま数える。位置は正確で、待ち時間は移動先までの大きさに比例する。
+- VBR の MP3 では、Xing の TOC から推定した場所へすぐ移る。位置は最大で曲の長さの約 1/256（5 分の曲で約 1.2 秒）ずれる。推定であることを
+  `Snapshot` から判別できるようにする必要がある。
+- エンジンは変えず、`ByteSource` の実装が先読みと読んだ範囲の保存をする。どの形式にも効くが、初回の転送量は減らない。エンジンは 64 KB ずつ順に
+  読むため、読み取りのたびに要求を送る実装では、往復の遅延も回数分かかる。
+
+Status: 判断待ち（2027-01-01）
+Decision needed: DrivePlayer での実際の待ち時間と、位置のずれをどこまで許せるか
+Related: [seek](architecture/media.md#seek)
+Trace: [PR #3](https://github.com/keita-t/drive-player-engine-core/pull/3)
 
 ## Points of Concern
 

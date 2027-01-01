@@ -43,9 +43,9 @@ bare.mp2  44100  2  0  30011  481  612  estimated  lossy
 bare.aac  44100  2  0  30011  1024  709  estimated  noisy
 bare.ac3  48000  2  0  32687  256  849  estimated  lossy
 bare.eac3  48000  2  0  32687  256  849  estimated  lossy
-bare.amr  8000  1  0  24011  40  109  estimated  speech
-bare.awb  16000  1  0  48011  95  214  estimated  speech
-amr.3gp  8000  1  0  24011  40  10  exact  speech
+bare.amr  8000  1  0  96011  40  109  estimated  speech
+bare.awb  16000  1  0  192011  95  214  estimated  speech
+amr.3gp  8000  1  0  96011  40  10  exact  speech
 dts.mp4  48000  2  0  32175  512  0  exact  lossy
 mka-aac-short.mka  44100  2  0  1501  0  0  estimated  lossy
 wav-u8.wav  44100  2  0  5003  0  0  exact  coarse

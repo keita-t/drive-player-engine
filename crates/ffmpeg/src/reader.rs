@@ -318,8 +318,8 @@ fn length(input: &Input, numbering: &Numbering, sample_rate: u32) -> Length {
 /// Transform codecs compute each block from the one before it as well, and some carry more: an MP3 frame may take bits
 /// from up to nine frames back, and HE-AAC rebuilds its upper band from the history of the lower one. Opus states the
 /// loudness of its bands as differences; the 80 ms its specification asks for leave an error of -50 dB, which halves with
-/// every further block. AMR can only begin at the beginning: it goes on repeating what it has heard, and its wideband makes up
-/// the highest sounds from random numbers.
+/// every further block. AMR repeats what it has heard, and a steady tone for seconds. Its wideband makes up the highest sounds
+/// from random numbers: those are others after every seek, and as loud.
 fn preroll(codec: &str) -> i64 {
     match codec {
         "mp3" => 12 * 1152,
@@ -329,8 +329,8 @@ fn preroll(codec: &str) -> i64 {
         "opus" => 30 * 960,
         "ac3" | "eac3" => 2 * 1536,
         "dts" => 4 * 4096,
-        // More than any media has.
-        "amr_nb" | "amr_wb" => 1 << 40,
+        "amr_nb" => 500 * 160,
+        "amr_wb" => 500 * 320,
         _ => 0,
     }
 }
