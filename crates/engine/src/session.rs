@@ -758,7 +758,7 @@ impl Session {
                 let written = deck.tape.written();
                 let ready = written.saturating_sub(deck.tape.claimed().max(from));
                 // What the output takes as it starts is gone at once, and the rest has to last until more is written.
-                let enough = duration_to_frames(deck.spec.latency + self.enough, deck.spec.sample_rate);
+                let enough = duration_to_frames(deck.spec.latency + self.enough, deck.spec.sample_rate).max(1);
                 if ready >= enough || current.end.as_ref().is_some_and(|end| written >= end.until) {
                     self.phase = Phase::Ready;
                     return true;

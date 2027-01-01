@@ -819,3 +819,18 @@ fn an_interruption_holds_the_position_back_and_is_made_up_for() {
     studio.pass_time(ms(1_500));
     assert_eq!(studio.said_to_be_heard(), Some(studio.heard_to));
 }
+
+#[test]
+fn nothing_at_all_is_not_enough_to_begin_with() {
+    let (sender, done) = std::sync::mpsc::channel();
+    // On a thread of its own, since a session that does not come to rest never comes back.
+    std::thread::spawn(move || {
+        let nothing = Config { start_buffer: Duration::ZERO, resume_buffer: Duration::ZERO, ..Config::default() };
+        let mut studio = Studio::with(Duration::ZERO, nothing);
+        studio.load(TestMedia::new(1, SECOND).item(), true);
+        studio.pass_until(phase(Phase::Ended));
+        assert_eq!(studio.sound(), frames(1, 0..SECOND));
+        sender.send(()).unwrap();
+    });
+    done.recv_timeout(Duration::from_secs(20)).expect("the session does not come to rest");
+}

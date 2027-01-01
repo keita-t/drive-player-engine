@@ -60,9 +60,15 @@ impl AudioOutput for Alarmed {
         Ok(StreamSpec { sample_rate: 48_000, channels: 2, latency: Duration::ZERO })
     }
 
+    /// The second stream breaks at once, and only then the first one's alarm comes again. While this has not returned the
+    /// engine can see to neither.
     fn open(&mut self, sound: SoundSource) -> Result<Box<dyn AudioStream>, OutputError> {
         let mut alarms = self.alarms.lock().unwrap();
         alarms.push(sound.alarm());
+        if let [first, second] = alarms.as_slice() {
+            second.stream_lost();
+            first.stream_lost();
+        }
         self.opened.send(alarms.len()).unwrap();
         Ok(Box::new(Silent))
     }
@@ -73,23 +79,12 @@ fn a_late_alarm_of_an_old_stream_does_not_hide_the_one_of_the_next() {
     let alarms: Arc<Mutex<Vec<OutputAlarm>>> = Arc::default();
     let (sender, opened) = mpsc::channel();
     let output = Alarmed { alarms: alarms.clone(), opened: sender };
-    // While the observer is called, the engine cannot see to either alarm.
-    let raising = alarms.clone();
-    let observer = move |event| {
-        if let Event::StateChanged { play_requested: false, .. } = event {
-            let alarms = raising.lock().unwrap();
-            alarms[1].stream_lost();
-            alarms[0].stream_lost();
-        }
-    };
-    let engine = Engine::new(Config::default(), Nothing, output, observer);
+    let engine = Engine::new(Config::default(), Nothing, output, |_| ());
     let wait = || opened.recv_timeout(Duration::from_secs(10)).expect("no stream was opened");
     engine.load(Item::new(Nothing), true);
     assert_eq!(wait(), 1);
     alarms.lock().unwrap()[0].stream_lost();
-    assert_eq!(wait(), 2);
-    engine.pause();
-    assert_eq!(wait(), 3);
+    assert_eq!((wait(), wait()), (2, 3));
 }
 
 /// Ten seconds of sound whose every sample says which frame it is of.
@@ -292,4 +287,49 @@ fn a_stream_that_does_not_start_is_replaced_if_it_ever_worked() {
         }
         assert!((0.0..=TAKEN as f32).contains(&wait()), "after {starts} starts");
     }
+}
+
+/// An output that says when its stream was told to stop.
+struct Stoppable(mpsc::Sender<Instant>);
+
+struct Stopping(mpsc::Sender<Instant>);
+
+impl AudioStream for Stopping {
+    fn start(&mut self) -> Result<(), OutputError> {
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), OutputError> {
+        let _ = self.0.send(Instant::now());
+        Ok(())
+    }
+}
+
+impl AudioOutput for Stoppable {
+    fn spec(&mut self) -> Result<StreamSpec, OutputError> {
+        Ok(StreamSpec { sample_rate: RATE, channels: 2, latency: Duration::ZERO })
+    }
+
+    fn open(&mut self, _: SoundSource) -> Result<Box<dyn AudioStream>, OutputError> {
+        Ok(Box::new(Stopping(self.0.clone())))
+    }
+}
+
+#[test]
+fn a_host_that_takes_its_time_over_an_event_does_not_keep_the_output_running() {
+    let ((sender, stopped), (told, ready)) = (mpsc::channel(), mpsc::channel());
+    let engine = Engine::new(Config::default(), Counting, Stoppable(sender), move |event| {
+        if let Event::StateChanged { phase: Phase::Ready, play_requested: true } = event {
+            told.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    engine.load(Item::new(Counting), true);
+    ready.recv_timeout(Duration::from_secs(10)).expect("it never was ready");
+    // Time for the stream to be started.
+    std::thread::sleep(Duration::from_millis(100));
+    let paused = Instant::now();
+    engine.pause();
+    let took = stopped.recv_timeout(Duration::from_secs(10)).expect("it was never stopped") - paused;
+    assert!(took < Duration::from_millis(500), "it took {took:?}");
 }

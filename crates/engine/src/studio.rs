@@ -320,7 +320,10 @@ impl Studio {
     }
 
     pub fn with_latency(latency: Duration) -> Self {
-        let config = Config::default();
+        Self::with(latency, Config::default())
+    }
+
+    pub fn with(latency: Duration, config: Config) -> Self {
         let orders = Arc::new(Orders::default());
         let now = Instant::now();
         Self {

@@ -42,8 +42,10 @@ fn a_seek_gives_the_same_frames_as_playing_up_to_there() {
         let all = read_all(&mut *fixture.open()).unwrap();
         let mut reader = fixture.open();
         let end = fixture.frames;
-        // Back and forth, so that no target profits from the one before.
-        for target in [end / 2, 0, end - 1, 1, end / 3, end * 9 / 10, 1_152, end / 5] {
+        // Back and forth, and each time after having read to the end, so that no target profits from the one before.
+        let all_over = (1..16).map(|part| end - end * part / 16 - part);
+        let near_the_end = (1..8).map(|part| end - part * 101);
+        for target in [end / 2, 0, end - 1, 1, 1_152].into_iter().chain(all_over).chain(near_the_end) {
             let at = reader.seek(target).unwrap_or_else(|error| panic!("{} to frame {target}: {error}", fixture.file));
             assert_eq!(at, target, "{}", fixture.file);
             let rest = read_all(&mut *reader).unwrap_or_else(|error| panic!("{}: {error}", fixture.file));

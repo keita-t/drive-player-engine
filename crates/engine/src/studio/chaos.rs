@@ -160,7 +160,16 @@ fn run(seed: u64, rates: &[u32]) {
     let mut dice = Dice(seed);
     // What the output says about its time changes by a few milliseconds. Then the position is not exactly what is heard.
     let wavers = !can_tell && dice.roll(2) == 0;
-    let mut studio = Studio::with_latency(Duration::from_millis(dice.roll(25) * 10));
+    let latency = Duration::from_millis(dice.roll(25) * 10);
+    // Within what the engine makes of a host's wishes, down to no buffer at all.
+    let buffer = Duration::from_millis([100, 800, 5_000][dice.roll(3) as usize]);
+    let config = Config {
+        buffer,
+        start_buffer: buffer / 2 * dice.roll(3) as u32 / 2,
+        resume_buffer: buffer / 2 * dice.roll(3) as u32 / 2,
+        ..Config::default()
+    };
+    let mut studio = Studio::with(latency, config);
     let mut known: Vec<Known> = Vec::new();
     // Playings that were said to follow, and then were not to.
     let mut revoked: Vec<PlayingId> = Vec::new();

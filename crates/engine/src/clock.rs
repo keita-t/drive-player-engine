@@ -14,7 +14,8 @@ use crate::time::{duration_to_frames, duration_to_frames_up, frames_to_duration}
 /// runs, its latest run alone decides.
 ///
 /// Where the sound is interrupted the line is not right for what comes before: it says too little until the interruption has
-/// passed. That may be as long as the output takes sound ahead of time, and then the line is exact again.
+/// passed, or, if nobody could be told of that yet, too much. Either is no more than what the output takes ahead of time, and
+/// afterwards the line is exact again.
 pub(crate) struct HeardClock {
     rate: u32,
     /// This many frames have been heard at this time. Unknown between the output's stopping and its next run.

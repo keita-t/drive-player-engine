@@ -208,6 +208,12 @@ impl Input {
     pub fn seek(&mut self, timestamp: i64) -> Result<(), MediaError> {
         // There is nothing before the first packet, and some demuxers refuse to look for it.
         let timestamp = timestamp.max(self.beginning.unwrap_or(i64::MIN));
+        if self.container() == "ogg" {
+            // Only some packets of a page state their time. FFmpeg fills in the others, and after a seek it may begin with the
+            // time of one and the bytes of another.
+            // SAFETY: the context is open, and this only changes what it does to packets from now on.
+            unsafe { (*self.context).flags |= AVFMT_FLAG_NOFILLIN };
+        }
         // SAFETY: the context is open, and the stream is one of its own.
         let code = unsafe { avformat_seek_file(self.context, self.stream as c_int, i64::MIN, timestamp, timestamp, 0) };
         check(code)

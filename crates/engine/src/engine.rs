@@ -3,7 +3,8 @@
 //! | thread | what it does | what it may wait for |
 //! |---|---|---|
 //! | the host's | calls [`Engine`] | nothing: a call changes the [`Session`] and returns |
-//! | control | runs the output's stream, tells the host what happened | the output, the host's observer |
+//! | control | runs the output's stream | the output |
+//! | events | tells the host what happened | the host's observer |
 //! | recorder | decodes and converts | the bytes of the items being written |
 //! | one per opening | opens an item | its bytes |
 //! | the output's | takes sound from the tape | nothing |
@@ -17,6 +18,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -114,20 +116,25 @@ impl Engine {
             volume: Arc::new(Volume::new(1.0)),
             last_playing: AtomicU64::new(0),
         });
-        let (controlling, recording) = (shared.clone(), shared.clone());
+        let (controlling, recording, telling) = (shared.clone(), shared.clone(), shared.clone());
+        let (events, told) = mpsc::channel();
         let control = move || {
             let control = Control {
                 shared: controlling,
                 media: Arc::new(media),
                 output: Box::new(output),
-                observer: Box::new(observer),
+                events,
                 buffer: config.buffer,
                 stream: None,
                 streams: 0,
             };
             control.run();
         };
-        let threads = vec![spawn("engine-control", control), spawn("engine-record", move || record(&recording))];
+        let threads = vec![
+            spawn("engine-control", control),
+            spawn("engine-record", move || record(&recording)),
+            spawn("engine-events", move || tell(&telling, told, observer)),
+        ];
         Self { shared, threads }
     }
 
@@ -286,6 +293,16 @@ fn record(shared: &Shared) {
     }
 }
 
+/// The thread that tells the host what happened. However long the host takes over it, the output is seen to.
+fn tell(shared: &Shared, events: mpsc::Receiver<Event>, mut observer: impl FnMut(Event)) {
+    for event in events {
+        if shared.closing.load(Ordering::Acquire) {
+            return;
+        }
+        observer(event);
+    }
+}
+
 /// Opens an item for a playing, on a thread of its own.
 fn open(media: &dyn MediaOpener, open: &Open) -> Result<Voice, MediaError> {
     let bytes = open.item.origin.source();
@@ -311,7 +328,7 @@ struct Control {
     shared: Arc<Shared>,
     media: Arc<dyn MediaOpener>,
     output: Box<dyn AudioOutput>,
-    observer: Box<dyn FnMut(Event)>,
+    events: mpsc::Sender<Event>,
     buffer: Duration,
     stream: Option<Running>,
     /// How many streams have been opened so far.
@@ -358,7 +375,8 @@ impl Control {
                 self.operate(step);
             }
             for event in events {
-                (self.observer)(event);
+                // Nobody is left to be told only when the engine is being closed.
+                let _ = self.events.send(event);
             }
         }
     }
