@@ -6,7 +6,6 @@
 //!
 //! FFmpeg is linked as shared libraries under the LGPL 2.1 or later.
 
-mod chain;
 mod decoder;
 mod error;
 mod input;

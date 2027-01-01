@@ -17,9 +17,6 @@ opus-a.opus  48000  0  32687  lossy
 opus-b.opus  48000  32687  24214  lossy
 ogg-flac-a.oga  44100  0  30011  exact
 ogg-flac-b.oga  44100  30011  22222  exact
-vorbis-chained.ogg  44100  0  52233  lossy
-opus-chained.opus  48000  0  56901  lossy
-ogg-flac-chained.oga  44100  0  52233  exact
 wav-u8.wav  44100  0  5003  coarse
 wav-s24.wav  44100  0  5003  exact
 wav-s32.wav  44100  0  5003  exact

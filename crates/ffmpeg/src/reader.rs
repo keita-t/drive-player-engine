@@ -5,13 +5,7 @@ use std::sync::{Arc, Once};
 use drive_player_engine::{AudioReader, ByteSource, Length, MediaError, MediaInfo, MediaOpener, PcmBlock, Speaker};
 use ffmpeg_sys::*;
 
-use crate::{
-    chain::{self, Chain, Part},
-    decoder::Decoder,
-    input::Input,
-    numbering::Numbering,
-    samples,
-};
+use crate::{decoder::Decoder, input::Input, numbering::Numbering, samples};
 
 /// Opens media with FFmpeg.
 ///
@@ -25,19 +19,7 @@ impl MediaOpener for FfmpegOpener {
         static QUIET: Once = Once::new();
         // SAFETY: sets one number, which the linked FFmpeg shares with no one.
         QUIET.call_once(|| unsafe { av_log_set_level(AV_LOG_QUIET) });
-        let reader = FfmpegReader::open(bytes.clone(), size)?;
-        if reader.info.container == "ogg" {
-            let parts = chain::parts(&*bytes, size)?;
-            if parts.len() > 1 {
-                let open = |range| -> Result<Box<dyn AudioReader>, _> {
-                    let part = Part { bytes: bytes.clone(), range };
-                    let size = part.open()?;
-                    Ok(Box::new(FfmpegReader::open(Arc::new(part), size)?))
-                };
-                return Ok(Box::new(Chain::new(parts.into_iter().map(open).collect::<Result<_, MediaError>>()?)?));
-            }
-        }
-        Ok(Box::new(reader))
+        Ok(Box::new(FfmpegReader::open(bytes, size)?))
     }
 }
 
