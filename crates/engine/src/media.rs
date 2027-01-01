@@ -119,31 +119,30 @@ pub struct MediaInfo {
 /// Decoded audio: interleaved samples, nominally from -1 to 1, in the rate and channels of [`MediaInfo`].
 #[derive(Clone, Debug, Default)]
 pub struct PcmBlock {
-    /// The number of the first frame, counted from the first audible frame of the media.
-    pub start: u64,
     /// The samples, frame by frame.
     pub samples: Vec<f32>,
 }
 
-/// **The audio of one opened media, as a run of numbered frames.**
+/// **The audio of one opened media, as one run of frames.**
 ///
 /// Frame 0 is the first frame that was there before encoding, and the last one is the last that was: what an encoder
-/// adds in front or behind (delay, padding) is not part of the audio, and a reader never lets it through. That, and that
-/// every frame has its right number, is all that gapless playback asks of a decoder.
+/// adds in front or behind (delay, padding) is not part of the audio, and a reader never lets it through. That, and that a
+/// seek leads to the right frame, is all that gapless playback asks of a decoder.
+///
+/// What to make of a damaged media is the reader's own affair. It gives what it can read, one frame after the other, and
+/// does not have to account for what is missing.
 pub trait AudioReader: Send {
     /// What the media is.
     fn info(&self) -> &MediaInfo;
 
-    /// Makes the next block begin exactly at `frame`, or the media end there if that is its length or more.
+    /// Makes the next block begin exactly at `frame`, and returns that. If the media ends before it there is no next block,
+    /// and what is returned is the number of its frames: that may be the first time anyone learns it.
     ///
     /// The frames are to be the same as if everything before had been decoded: whatever a decoder needs to settle
     /// happens here and is not heard.
-    fn seek(&mut self, frame: u64) -> Result<(), MediaError>;
+    fn seek(&mut self, frame: u64) -> Result<u64, MediaError>;
 
     /// Replaces `block` by the next frames, one or more of them, and says so with `true`; `false` at the end.
-    ///
-    /// Blocks follow each other without a break unless the media has one: frames that are missing from the numbers are
-    /// played as silence, so that everything after them stays in its place.
     fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError>;
 }
 

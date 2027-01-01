@@ -19,6 +19,8 @@ pub const AV_LOG_QUIET: c_int = -8;
 
 /// To [`avio_alloc_context`]'s `seek`: asks for the size instead of seeking.
 pub const AVSEEK_SIZE: c_int = 0x10000;
+/// For a format context: give only the timestamps the container states.
+pub const AVFMT_FLAG_NOFILLIN: c_int = 0x0010;
 
 /// An error code made of four characters.
 const fn error_tag(tag: [u8; 4]) -> c_int {

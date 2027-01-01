@@ -5,6 +5,9 @@
 //! follow the current item on the tape. So at the end of every item the recorder keeps a *seam*: the state of the
 //! conversion just before anything that follows had a part in it. Whatever comes to follow the item, and however often
 //! that changes, is written from there.
+//!
+//! At another rate the last frames of an item depend on the first ones of what follows it, and bytes may be a long time
+//! coming. So a [`Voice`] brings its first moments along. Two items are joined without waiting for anything.
 
 use std::{
     collections::VecDeque,
@@ -14,7 +17,7 @@ use std::{
 
 use crate::{
     convert::Converter,
-    media::{AudioReader, MediaError, MediaInfo, PcmBlock},
+    media::{AudioReader, Length, MediaError, MediaInfo, PcmBlock},
     mix::Mixer,
     output::StreamSpec,
     session::PlayingId,
@@ -22,8 +25,9 @@ use crate::{
     time::{duration_to_frames, frames_to_duration},
 };
 
-/// Silence in place of missing frames is written in runs of this many.
-const SILENCE: u64 = 4_096;
+/// How much of its sound a voice has read before it is anyone's turn. The conversion looks ahead by 36 frames of the lower of
+/// the two rates, which is less than this for any rate there is.
+pub(crate) const FIRST_MOMENTS: Duration = Duration::from_millis(10);
 
 /// The opened media of one playing.
 pub(crate) struct Voice {
@@ -31,22 +35,68 @@ pub(crate) struct Voice {
     reader: Box<dyn AudioReader>,
     /// The frame of the media its sound on the tape begins with.
     start: u64,
-    /// The frame the reader is at.
+    /// The next frame to be read.
     at: u64,
+    /// What was read ahead of that, and how it went on after it, unless that is still to be seen.
+    first: VecDeque<PcmBlock>,
+    then: Option<Result<bool, MediaError>>,
 }
 
 impl Voice {
     /// The playing of `reader` from `start` on, or from its head when it does not reach that far.
     pub fn new(id: PlayingId, mut reader: Box<dyn AudioReader>, start: Duration) -> Result<Self, MediaError> {
         let info = reader.info();
-        let mut start = duration_to_frames(start, info.sample_rate);
-        if info.length.frames().is_some_and(|length| start >= length) {
-            start = 0;
+        let wanted = duration_to_frames(start, info.sample_rate);
+        let mut start = 0;
+        // An estimate does not tell. Then only going there does.
+        if wanted > 0 && !matches!(info.length, Length::Exact(length) if wanted >= length) {
+            start = reader.seek(wanted)?;
+            if start < wanted {
+                start = reader.seek(0)?;
+            }
         }
-        if start > 0 {
-            reader.seek(start)?;
+        let mut voice = Self { id, reader, start, at: start, first: VecDeque::new(), then: None };
+        voice.read_first_moments();
+        Ok(voice)
+    }
+
+    /// Nothing that goes wrong here matters before the sound comes to that place.
+    fn read_first_moments(&mut self) {
+        let enough = duration_to_frames(FIRST_MOMENTS, self.info().sample_rate) as usize * self.info().speakers.len();
+        let mut samples = 0;
+        while samples < enough && self.then.is_none() {
+            let mut block = PcmBlock::default();
+            match self.reader.read(&mut block) {
+                Ok(true) => {
+                    samples += block.samples.len();
+                    self.first.push_back(block);
+                }
+                end => self.then = Some(end),
+            }
         }
-        Ok(Self { id, reader, start, at: start })
+    }
+
+    /// What is known to go wrong within its first moments.
+    pub fn take_failure(&mut self) -> Option<MediaError> {
+        self.then.take_if(|then| then.is_err())?.err()
+    }
+
+    /// As [`AudioReader::read`].
+    fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
+        if let Some(first) = self.first.pop_front() {
+            *block = first;
+            return Ok(true);
+        }
+        self.then.take().unwrap_or_else(|| self.reader.read(block))
+    }
+
+    /// Goes to its start, or to the end of the media if that comes before it, and then that is how long it is.
+    fn rewind(&mut self) -> Result<(), MediaError> {
+        self.first.clear();
+        self.then = None;
+        self.start = self.reader.seek(self.start)?;
+        self.at = self.start;
+        Ok(())
     }
 
     pub fn info(&self) -> &MediaInfo {
@@ -80,21 +130,21 @@ pub(crate) enum Order {
         voice: Voice,
         cut: Cut,
     },
-    /// Write the current voice from another position.
+    /// Write the current voice from another position, and let go of the one after it.
     Seek {
         to: Duration,
         cut: Cut,
     },
-    /// The current voice has been written to its end, and this one follows it: from `cut` on, or, when the output has
-    /// gone past the seam, from where the tape ends.
+    /// The current voice has been written to its end, and this one follows it. `cut` is at the seam, or wherever the output
+    /// is in what depends on it.
     Join {
         voice: Voice,
-        cut: Option<Cut>,
+        cut: Cut,
     },
-    /// The next voice, `id`, does not follow after all. What was written of it is cut off.
+    /// The next voice, `id`, does not follow after all. What was written of it is cut off, likewise.
     Unjoin {
         id: PlayingId,
-        cut: Option<Cut>,
+        cut: Cut,
     },
     /// The voice before `to` has been heard to its end, and `to` is the current one now.
     Advance {
@@ -175,8 +225,6 @@ pub(crate) struct Written {
 pub(crate) enum Cue {
     /// This one.
     Next(Voice),
-    /// The one that was with the recorder already.
-    NextAgain,
     /// Nothing, as far as is known.
     Silence,
     /// The tape was cut in the meantime. The order that says how to go on is on its way.
@@ -212,61 +260,35 @@ struct Part {
     mixer: Mixer,
     /// Where it ends, once it is written to its end.
     seam: Option<Seam>,
-    /// The block that was read is still to be written, after the silence before it.
-    held: bool,
-    /// What went wrong before it could be read.
-    failure: Option<MediaError>,
-}
-
-enum Sound {
-    Block,
-    Silence(usize),
-    End,
+    /// The voice has to be rewound before it can be read: its reader is somewhere else, or nobody knows where, because it
+    /// failed.
+    astray: bool,
 }
 
 impl Part {
     fn new(voice: Voice) -> Self {
-        Self { voice, mixer: Mixer::Pass, seam: None, held: false, failure: None }
+        Self { voice, mixer: Mixer::Pass, seam: None, astray: false }
     }
 
     /// Gets ready to be written from its start.
     fn rewind(&mut self, channels: usize) {
         self.mixer = Mixer::new(&self.voice.info().speakers, channels);
         self.seam = None;
-        self.held = false;
-        self.failure = None;
-        if self.voice.at != self.voice.start {
-            self.failure = self.voice.reader.seek(self.voice.start).err();
-            self.voice.at = self.voice.start;
-        }
+        self.astray |= self.voice.at != self.voice.start;
+        self.voice.at = self.voice.start;
     }
 
-    /// The next of its sound, without a break: frames that are missing are made up for by silence, and frames that come
-    /// twice are left out, so that on the tape a second of its time is always a second.
-    fn read(&mut self, block: &mut PcmBlock) -> Result<Sound, MediaError> {
-        if let Some(failure) = self.failure.take() {
-            return Err(failure);
+    /// As [`AudioReader::read`].
+    fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
+        if self.astray {
+            self.voice.rewind()?;
         }
-        let channels = self.voice.info().speakers.len();
-        loop {
-            if !std::mem::take(&mut self.held) && !self.voice.reader.read(block)? {
-                return Ok(Sound::End);
-            }
-            let missing = block.start.saturating_sub(self.voice.at);
-            if missing > 0 {
-                self.held = true;
-                let silence = missing.min(SILENCE);
-                self.voice.at += silence;
-                return Ok(Sound::Silence(silence as usize));
-            }
-            let frames = (block.samples.len() / channels) as u64;
-            let repeated = self.voice.at - block.start;
-            if repeated < frames {
-                block.samples.drain(..repeated as usize * channels);
-                self.voice.at = block.start + frames;
-                return Ok(Sound::Block);
-            }
+        let more = self.voice.read(block);
+        self.astray = more.is_err();
+        if let Ok(true) = more {
+            self.voice.at += (block.samples.len() / self.voice.info().speakers.len()) as u64;
         }
+        more
     }
 }
 
@@ -295,6 +317,8 @@ pub(crate) struct Recorder {
     /// Sound in the output's form that is still to go onto the tape, from the sample `done` on.
     ready: Vec<f32>,
     done: usize,
+    /// How many more samples of it the output has taken already, as they were before what follows an item changed.
+    taken: usize,
 }
 
 impl Recorder {
@@ -311,22 +335,17 @@ impl Recorder {
         let Some(part) = part else { return Step::Idle };
         let channels = usize::from(desk.spec.channels);
         let failure = match part.read(&mut self.block) {
-            Ok(Sound::Block) => {
+            Ok(true) => {
                 desk.converter.push(part.mixer.mix(&self.block.samples, &mut self.mixed), &mut self.ready);
                 return Step::Worked;
             }
-            Ok(Sound::Silence(frames)) => {
-                self.mixed.clear();
-                self.mixed.resize(frames * channels, 0.0);
-                desk.converter.push(&self.mixed, &mut self.ready);
-                return Step::Worked;
-            }
-            Ok(Sound::End) => None,
+            Ok(false) => None,
             Err(failure) => Some(failure),
         };
 
         // Everything before this is on the tape, since nothing is read before that.
-        let seam = Seam { frame: desk.tape.end(), converter: desk.converter.clone() };
+        let frame = desk.tape.end() - (self.taken / channels) as u64;
+        let seam = Seam { frame, converter: desk.converter.clone() };
         let cue = director.written(Written {
             id: part.voice.id,
             edition: desk.tape.edition(),
@@ -336,7 +355,7 @@ impl Recorder {
             failure,
         });
         part.seam = Some(seam);
-        if matches!(cue, Cue::Next(_) | Cue::NextAgain) && turn == Turn::Next {
+        if matches!(cue, Cue::Next(_)) && turn == Turn::Next {
             // Something follows the next voice: then that is the current one already, and the order is on its way.
             self.advance();
         }
@@ -345,7 +364,6 @@ impl Recorder {
                 self.next = Some(Part::new(voice));
                 self.begin(Turn::Next);
             }
-            Cue::NextAgain => self.begin(Turn::Next),
             Cue::Silence => {
                 self.end_signal();
                 self.turn = None;
@@ -358,6 +376,9 @@ impl Recorder {
     /// Puts what is ready onto the tape.
     fn write(&mut self) -> Step {
         let Some(desk) = &mut self.desk else { return Step::Idle };
+        let taken = self.taken.min(self.ready.len() - self.done);
+        self.taken -= taken;
+        self.done += taken;
         match desk.tape.write(&self.ready[self.done..]) {
             Ok(frames) => {
                 self.done += frames * usize::from(desk.spec.channels);
@@ -376,6 +397,17 @@ impl Recorder {
         }
     }
 
+    /// The playing whose bytes the next step asks for, if it asks for any.
+    #[cfg(test)]
+    pub fn is_about_to_read(&mut self) -> Option<PlayingId> {
+        let part = match self.turn? {
+            Turn::Current => self.current.as_ref()?,
+            Turn::Next => self.next.as_ref()?,
+        };
+        let has_some = part.astray || !part.voice.first.is_empty() || part.voice.then.is_some();
+        (self.done == self.ready.len() && !has_some).then_some(part.voice.id)
+    }
+
     pub fn obey(&mut self, order: Order) {
         match order {
             Order::Attach { tape, spec } => {
@@ -390,23 +422,20 @@ impl Recorder {
             }
             Order::Seek { to, cut } => {
                 self.start_over(cut);
+                self.next = None;
                 if let Some(current) = &mut self.current {
                     current.voice.start_at(to);
                     self.begin(Turn::Current);
                 }
             }
             Order::Join { voice, cut } => {
-                if let Some(cut) = cut {
-                    self.return_to_seam(cut);
-                }
+                self.return_to_seam(cut);
                 self.next = Some(Part::new(voice));
                 self.begin(Turn::Next);
             }
             Order::Unjoin { id, cut } => {
-                if let Some(cut) = cut {
-                    self.return_to_seam(cut);
-                    self.end_signal();
-                }
+                self.return_to_seam(cut);
+                self.end_signal();
                 self.next.take_if(|next| next.voice.id == id);
             }
             Order::Advance { to } => {
@@ -453,6 +482,7 @@ impl Recorder {
     fn discard(&mut self) {
         self.ready.clear();
         self.done = 0;
+        self.taken = 0;
         self.turn = None;
     }
 
@@ -466,12 +496,16 @@ impl Recorder {
     }
 
     /// Goes on at `cut`, where the current voice ends, as if nothing had followed it yet.
+    ///
+    /// The output may have taken some of the frames between the seam and the end of the voice. Those cannot be changed any
+    /// more, but they are converted once more, since the ones after them come out of the same state.
     fn return_to_seam(&mut self, cut: Cut) {
         self.start_over(cut);
         if let (Some(desk), Some(seam)) = (&mut self.desk, self.current.as_ref().and_then(|current| current.seam.as_ref()))
-            // When the output was past the seam already, the cut is where the voice's last frames end, and they stay.
-            && seam.frame == cut.frame
+            // If it has taken all of them, what follows begins anew.
+            && cut.frame < seam.frame + seam.converter.owed() as u64
         {
+            self.taken = (cut.frame - seam.frame) as usize * usize::from(desk.spec.channels);
             desk.converter = seam.converter.clone();
         }
     }

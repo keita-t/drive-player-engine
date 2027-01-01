@@ -52,6 +52,14 @@ FORMATS = [
     ("ogg-flac", "oga", 44_100, "exact", ["-c:a", "flac", "-sample_fmt", "s16", "-page_duration", "100000"]),
 ]
 
+# Ogg files of several pages of the usual size, a second each. What a demuxer makes of a seek depends on those.
+LONG = [
+    ("vorbis", "ogg", 44_100, "lossy", ["-c:a", "libvorbis", "-q:a", "6"]),
+    ("opus", "opus", 48_000, "lossy", ["-c:a", "libopus", "-b:a", "128k"]),
+    ("ogg-flac", "oga", 44_100, "exact", ["-c:a", "flac", "-sample_fmt", "s16"]),
+]
+LONG_SECONDS = 4
+
 # The other PCM encodings, which need no second half: they share everything but the samples with the first.
 PCM = [("u8", "u8"), ("s24", "pcm_s24le"), ("s32", "pcm_s32le"), ("f32", "pcm_f32le")]
 
@@ -64,6 +72,10 @@ def main():
             file = f"{name}-{half}.{extension}"
             encode(file, rate, first, last, *arguments)
             lines.append(f"{file}  {rate}  {first}  {last - first}  {accuracy}")
+    for name, extension, rate, accuracy, arguments in LONG:
+        file, frames = f"{name}-long.{extension}", LONG_SECONDS * rate + 1_234
+        encode(file, rate, 0, frames, *arguments)
+        lines.append(f"{file}  {rate}  0  {frames}  {accuracy}")
     for name, codec in PCM:
         file = f"wav-{name}.wav"
         encode(file, 44_100, 0, 5_003, "-c:a", codec if codec.startswith("pcm_") else f"pcm_{codec}")

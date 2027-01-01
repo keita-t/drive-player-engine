@@ -14,7 +14,7 @@ use std::{
 };
 
 use drive_player_engine::{
-    AudioOutput, ByteOrigin, Config, Engine, Event, Item, Length, LocalFile, MediaOpener, Phase, PlayingId,
+    AudioOutput, ByteOrigin, Config, Engine, Event, Item, Length, LocalFile, MediaOpener, PlaybackError, PlayingId,
 };
 use drive_player_engine_cpal::CpalOutput;
 use drive_player_engine_ffmpeg::FfmpegOpener;
@@ -37,7 +37,11 @@ fn main() -> ExitCode {
             }
         }
         ["play", files @ ..] if !files.is_empty() => play(CpalOutput::new(), files, Duration::ZERO),
-        ["render", out, files @ ..] if !files.is_empty() => play(WavOutput::new(out), files, Duration::ZERO),
+        ["render", out, files @ ..] if !files.is_empty() => {
+            let output = WavOutput::new(out);
+            let outcome = output.outcome();
+            play(output, files, Duration::ZERO).and_then(|()| Ok(outcome.check()?))
+        }
         ["info", files @ ..] if !files.is_empty() => files.iter().try_for_each(|file| describe(file)),
         _ => {
             eprintln!("{USAGE}");
@@ -53,23 +57,32 @@ fn main() -> ExitCode {
     }
 }
 
-fn file(path: &str) -> LocalFile {
+fn file_at(path: &str) -> LocalFile {
     LocalFile(PathBuf::from(path))
 }
 
+/// One playing, and which of the files it is of.
+#[derive(Clone, Copy)]
+struct Given {
+    playing: PlayingId,
+    file: usize,
+}
+
 /// Plays `files` one after the other, the first from `start` on.
+///
+/// What an event says may be over when it is read here, and something else be current: the files can be shorter than it
+/// takes to hear of them. So where the program is follows from the events alone, each of which names its playing, and
+/// never from what the engine does by now.
 fn play(output: impl AudioOutput + 'static, files: &[&str], start: Duration) -> Result<(), Box<dyn Error>> {
     let (sender, events) = mpsc::channel();
     let engine = Engine::new(Config::default(), FfmpegOpener, output, move |event| {
         let _ = sender.send(event);
     });
-    let item = |index: usize| files.get(index).map(|path| Item::new(file(path)));
+    let item = |file: usize| files.get(file).map(|path| Item::new(file_at(path)));
     let first = item(0).ok_or("there is nothing to play")?.starting_at(start);
-    // Which file each playing is.
-    let mut playings = vec![(engine.load(first, true), 0)];
-    let index_of = |playings: &[(PlayingId, usize)], playing| {
-        playings.iter().find(|(id, _)| *id == playing).map_or(0, |(_, index)| *index)
-    };
+    let mut current = Given { playing: engine.load(first, true), file: 0 };
+    // What was said to follow the current one, and the file that is to be given after that.
+    let (mut following, mut upcoming) = (None, 1);
     let mut failed = false;
     loop {
         show_position(&engine);
@@ -78,43 +91,47 @@ fn play(output: impl AudioOutput + 'static, files: &[&str], start: Duration) -> 
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        let current = engine.snapshot().playing;
         match event {
-            Event::Started { playing } => {
-                let index = index_of(&playings, playing);
-                say(&format!("▶ {}", files[index]));
-                // If it is over already, its end is told next, and leads on.
-                if let Some(next) = item(index + 1)
-                    && let Ok(next) = engine.set_next(playing, next)
-                {
-                    playings.push((next, index + 1));
-                }
+            Event::Started { playing } if playing == current.playing => say(&format!("▶ {}", files[current.file])),
+            Event::Ended { playing } if playing == current.playing => {
+                // With nothing after it, what is said to follow it now is current at once. That happens when it ends without
+                // having begun, because it has no sound or less than a frame.
+                let next = match (following.take(), item(upcoming)) {
+                    (Some(next), _) => next,
+                    (None, Some(next)) => {
+                        upcoming += 1;
+                        Given { playing: engine.set_next(playing, next)?, file: upcoming - 1 }
+                    }
+                    (None, None) => break,
+                };
+                current = next;
+                continue;
             }
+            // No other file will do better.
+            Event::Failed { error: PlaybackError::Output(error), .. } => return Err(error.to_string().into()),
             Event::Failed { playing, error } => {
+                let Some(given) =
+                    [Some(current), following].into_iter().flatten().find(|given| given.playing == playing)
+                else {
+                    // It was replaced since.
+                    continue;
+                };
                 failed = true;
-                let index = index_of(&playings, playing);
-                say(&format!("✗ {}: {error}", files[index]));
-                let Some(next) = item(index + 1) else {
-                    if current == Some(playing) {
-                        break;
-                    } else {
-                        continue;
-                    };
-                };
-                let next = match current {
-                    Some(current) if current != playing => engine.set_next(current, next),
-                    _ => Ok(engine.load(next, true)),
-                };
-                playings.extend(next.map(|next| (next, index + 1)));
-            }
-            Event::StateChanged { phase: Phase::Ended, .. } => {
-                let index = current.map_or(0, |current| index_of(&playings, current));
-                match item(index + 1).filter(|_| playings.last().is_some_and(|(_, last)| *last == index)) {
-                    Some(next) => playings.push((engine.load(next, true), index + 1)),
-                    None => break,
+                say(&format!("✗ {}: {error}", files[given.file]));
+                (following, upcoming) = (None, given.file + 1);
+                if given.playing == current.playing {
+                    let Some(next) = item(upcoming) else { break };
+                    current = Given { playing: engine.load(next, true), file: upcoming };
+                    upcoming += 1;
+                    continue;
                 }
             }
-            _ => {}
+            _ => continue,
+        }
+        // Nothing was said to follow the current one yet, so it still is current, however long it has been over.
+        if let Some(next) = item(upcoming) {
+            following = Some(Given { playing: engine.set_next(current.playing, next)?, file: upcoming });
+            upcoming += 1;
         }
     }
     say("");
@@ -147,7 +164,7 @@ fn clock(time: Duration) -> String {
 }
 
 fn describe(path: &str) -> Result<(), Box<dyn Error>> {
-    let bytes = file(path).source();
+    let bytes = file_at(path).source();
     let size = bytes.open()?;
     let reader = FfmpegOpener.open(bytes, size)?;
     let info = reader.info();

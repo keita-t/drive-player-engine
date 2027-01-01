@@ -10,9 +10,8 @@ use crate::{
     input::Input,
 };
 
-/// How many packets in a row may be undecodable before the media is given up. A damaged stretch is skipped, and the
-/// numbering of the frames after it makes up for its length; a media with nothing else in it is not worth reading
-/// through.
+/// How many packets in a row may be undecodable before the media is given up. A damaged stretch is skipped; a
+/// media with nothing else in it is not worth reading through.
 const MAX_DAMAGED_PACKETS: u32 = 200;
 
 /// FFmpeg's decoder for one stream.

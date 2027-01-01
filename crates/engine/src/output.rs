@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    clock::{Gap, HeardClock},
+    clock::HeardClock,
     tape::{Claim, TapeReader},
     time::frames_to_duration,
 };
@@ -110,8 +110,6 @@ pub struct SoundSource {
     clock: Arc<HeardClock>,
     /// Frames of silence given out since the last sound.
     silence: u64,
-    /// An interruption the clock has not been told of.
-    gap: Option<Gap>,
     volume: Arc<Volume>,
     /// The volume the last frame was played at.
     applied: f32,
@@ -127,7 +125,7 @@ impl SoundSource {
         alarm: OutputAlarm,
     ) -> Self {
         let applied = volume.get();
-        Self { spec, reader, clock, silence: 0, gap: None, volume, applied, alarm }
+        Self { spec, reader, clock, silence: 0, volume, applied, alarm }
     }
 
     /// What the sound is like.
@@ -153,18 +151,15 @@ impl SoundSource {
     /// Tells the clock when the frames just claimed are heard, of `asked` that could have been.
     fn keep_time(&mut self, claim: Claim, asked: usize, heard_at: Instant) {
         let mut at = heard_at;
-        if claim.frames == 0 {
+        if claim.frames > 0 {
+            self.silence = 0;
+        } else {
             // The sound before this has ended when the silence that followed it began, even if the output was stopped since.
             // Saying so every time keeps the end of the last item as exact as the device is.
             let silence = frames_to_duration(self.silence, self.spec.sample_rate);
             at = heard_at.checked_sub(silence).unwrap_or(heard_at);
-        } else if self.silence > 0 {
-            self.gap = Some(Gap { frame: claim.from, length: self.silence });
-            self.silence = 0;
         }
-        if self.clock.record(claim.from, at, self.gap) {
-            self.gap = None;
-        }
+        self.clock.record(claim.from, at);
         self.silence += (asked - claim.frames) as u64;
     }
 
@@ -190,7 +185,7 @@ impl SoundSource {
 
 /// Tells the engine that a stream stopped working on its own: the device was unplugged, or reset.
 ///
-/// The engine opens a new stream, and goes on from the last sound that was heard. Not for the real-time callback.
+/// The engine opens a new stream, and goes on about where the listener was. Not for the real-time callback.
 #[derive(Clone)]
 pub struct OutputAlarm(Arc<dyn Fn() + Send + Sync>);
 

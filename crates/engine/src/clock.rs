@@ -12,66 +12,46 @@ use crate::time::{duration_to_frames, duration_to_frames_up, frames_to_duration}
 /// While sound comes out without interruption, one frame and the time it is heard at say the time of every other. The
 /// callback names such a frame with each run it takes. Nothing is added up and nothing drifts: however long a stream
 /// runs, its latest run alone decides.
+///
+/// Where the sound is interrupted the line is not right for what comes before: it says too little until the interruption has
+/// passed, or, if nobody could be told of that yet, too much. Either is no more than what the output takes ahead of time, and
+/// afterwards the line is exact again.
 pub(crate) struct HeardClock {
     rate: u32,
-    line: Mutex<Line>,
-}
-
-#[derive(Default)]
-struct Line {
     /// This many frames have been heard at this time. Unknown between the output's stopping and its next run.
-    anchor: Option<(u64, Instant)>,
-    gap: Gap,
-}
-
-/// An interruption the listener may not have come to yet, since the output takes sound ahead of time: the frames before
-/// `frame` are heard `length` frames earlier than the line through the frames after it says.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Gap {
-    pub frame: u64,
-    pub length: u64,
+    anchor: Mutex<Option<(u64, Instant)>>,
 }
 
 impl HeardClock {
     pub fn new(rate: u32) -> Self {
-        Self { rate, line: Mutex::default() }
+        Self { rate, anchor: Mutex::default() }
     }
 
-    /// The frames from `frame` on are heard from `at` on, after `gap` if there was one. For the output's callback, which
-    /// may not wait: `false` if someone was reading the line, and it has to be said again with the next run.
-    pub fn record(&self, frame: u64, at: Instant, gap: Option<Gap>) -> bool {
-        let Ok(mut line) = self.line.try_lock() else { return false };
-        line.anchor = Some((frame, at));
-        line.gap = gap.unwrap_or(line.gap);
-        true
-    }
-
-    /// Whether a run has been recorded since the output was started.
-    pub fn is_running(&self) -> bool {
-        self.lock().anchor.is_some()
+    /// The frames from `frame` on are heard from `at` on. For the output's callback, which may not wait: if someone is
+    /// reading the line at this moment, the next run will do.
+    pub fn record(&self, frame: u64, at: Instant) {
+        if let Ok(mut anchor) = self.anchor.try_lock() {
+            *anchor = Some((frame, at));
+        }
     }
 
     /// Forgets when frames are heard. For when the output has stopped: time goes on, and the frames do not.
     pub fn forget(&self) {
-        self.lock().anchor = None;
+        *self.lock() = None;
     }
 
-    /// How many frames have been heard by `now`, if the tape is long enough.
-    pub fn heard_by(&self, now: Instant) -> Option<u64> {
-        let line = self.lock();
-        let (frame, at) = line.anchor?;
-        let heard = match now.checked_duration_since(at) {
-            Some(since) => frame + duration_to_frames(since, self.rate),
-            None => frame.saturating_sub(duration_to_frames_up(at - now, self.rate)),
-        };
-        if heard >= line.gap.frame { Some(heard) } else { Some((heard + line.gap.length).min(line.gap.frame)) }
+    /// How many frames have been heard by `now`, if the tape is long enough. Negative before the first.
+    pub fn heard_by(&self, now: Instant) -> Option<i64> {
+        let (frame, at) = (*self.lock())?;
+        Some(match now.checked_duration_since(at) {
+            Some(since) => frame as i64 + duration_to_frames(since, self.rate) as i64,
+            None => frame as i64 - duration_to_frames_up(at - now, self.rate) as i64,
+        })
     }
 
     /// When the first `frames` frames will have been heard.
     pub fn time_of(&self, frames: u64) -> Option<Instant> {
-        let line = self.lock();
-        let (frame, at) = line.anchor?;
-        // For a frame before a gap this is late by the gap, and whoever waits for it looks again then.
+        let (frame, at) = (*self.lock())?;
         if frames >= frame {
             at.checked_add(frames_to_duration(frames - frame, self.rate))
         } else {
@@ -80,8 +60,8 @@ impl HeardClock {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Line> {
-        self.line.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Option<(u64, Instant)>> {
+        self.anchor.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -92,26 +72,34 @@ impl HeardClock {
 pub(crate) struct PlayHead {
     heard: u64,
     moving: bool,
+    /// Whether it goes on from there as time does.
+    advancing: bool,
 }
 
 impl PlayHead {
     pub fn new() -> Self {
-        Self { heard: 0, moving: false }
+        Self { heard: 0, moving: false, advancing: false }
     }
 
     /// The head at `now`, on a tape the output has taken up to `claimed`.
     pub fn advance(&mut self, clock: &HeardClock, claimed: u64, now: Instant) -> u64 {
-        if self.moving
-            && let Some(heard) = clock.heard_by(now)
-        {
-            self.heard = self.heard.max(heard.min(claimed));
+        let by_the_clock = clock.heard_by(now).filter(|_| self.moving);
+        if let Some(heard) = by_the_clock {
+            self.heard = self.heard.max((heard.max(0) as u64).min(claimed));
         }
+        // Where it waits for the clock, or for the output to take more, it stands still.
+        self.advancing = by_the_clock == Some(self.heard as i64) && self.heard < claimed;
         self.heard
     }
 
     /// Where the head was when it was last advanced.
     pub fn heard(&self) -> u64 {
         self.heard
+    }
+
+    /// Whether it was going on as time does then, at `frame` or after it.
+    pub fn is_advancing_from(&self, frame: u64) -> bool {
+        self.advancing && self.heard >= frame
     }
 
     /// Lets the head follow the clock, or holds it where it is.
@@ -139,11 +127,11 @@ mod tests {
     fn frames_are_heard_when_the_output_says_and_evenly_from_there() {
         let (clock, start) = clock();
         assert_eq!(clock.heard_by(start), None);
-        clock.record(960, start, None);
+        clock.record(960, start);
         assert_eq!(clock.heard_by(start), Some(960));
         assert_eq!(clock.heard_by(start + ms(10)), Some(1_440));
         assert_eq!(clock.heard_by(start - ms(10)), Some(480));
-        assert_eq!(clock.heard_by(start - ms(500)), Some(0), "nothing was heard before the beginning");
+        assert_eq!(clock.heard_by(start - ms(30)), Some(-480), "nothing is heard before the beginning");
         assert_eq!(clock.time_of(1_920), Some(start + ms(20)));
         assert_eq!(clock.time_of(480), Some(start - ms(10) + Duration::from_nanos(1)));
     }
@@ -152,22 +140,10 @@ mod tests {
     fn at_the_time_of_a_frame_it_has_been_heard() {
         let clock = HeardClock::new(44_100);
         let start = Instant::now() + ms(1_000);
-        clock.record(10_007, start, None);
+        clock.record(10_007, start);
         for frames in [9_000, 10_006, 10_007, 10_008, 33_333] {
-            assert!(clock.heard_by(clock.time_of(frames).unwrap()).unwrap() >= frames);
+            assert!(clock.heard_by(clock.time_of(frames).unwrap()).unwrap() >= frames as i64);
         }
-    }
-
-    #[test]
-    fn before_a_gap_everything_is_heard_earlier() {
-        let (clock, start) = clock();
-        // 20 ms of sound, 10 ms of silence, and sound again, all taken before any of it is heard.
-        clock.record(0, start, None);
-        clock.record(960, start + ms(30), Some(Gap { frame: 960, length: 480 }));
-        clock.record(1_440, start + ms(40), None);
-        assert_eq!(clock.heard_by(start + ms(15)), Some(720));
-        assert_eq!(clock.heard_by(start + ms(25)), Some(960), "during the silence");
-        assert_eq!(clock.heard_by(start + ms(35)), Some(1_200));
     }
 
     #[test]
@@ -176,13 +152,48 @@ mod tests {
         let mut head = PlayHead::new();
         head.set_moving(true);
         assert_eq!(head.advance(&clock, 0, start), 0);
-        clock.record(0, start, None);
+        clock.record(0, start);
         assert_eq!(head.advance(&clock, 960, start + ms(15)), 720);
         // The next run is announced 5 ms later than the one before promised.
-        clock.record(960, start + ms(25), None);
+        clock.record(960, start + ms(25));
         assert_eq!(head.advance(&clock, 1_920, start + ms(16)), 720);
         assert_eq!(head.advance(&clock, 1_920, start + ms(25)), 960);
         assert_eq!(head.advance(&clock, 1_920, start + ms(900)), 1_920);
+    }
+
+    #[test]
+    fn a_head_that_waits_for_the_clock_does_not_advance() {
+        let (clock, start) = clock();
+        let mut head = PlayHead::new();
+        head.set_moving(true);
+        clock.record(0, start);
+        let mut look = |ms_after| {
+            let heard = head.advance(&clock, 9_600, start + ms(ms_after));
+            (heard, head.is_advancing_from(0))
+        };
+        assert_eq!(look(15), (720, true));
+        // The next run is announced 5 ms later than the one before promised.
+        clock.record(960, start + ms(25));
+        assert_eq!(look(16), (720, false));
+        assert_eq!(look(20), (720, true), "it is where the clock is again");
+        assert_eq!(look(21), (768, true));
+    }
+
+    #[test]
+    fn sound_is_being_heard_from_its_first_frame_to_its_last() {
+        let (clock, start) = clock();
+        let mut head = PlayHead::new();
+        head.set_moving(true);
+        // The output takes a run that begins anew at frame 4800, which is heard 100 ms later.
+        clock.record(4_800, start + ms(100));
+        let mut sounds_at = |ms_after| {
+            head.advance(&clock, 9_600, start + ms(ms_after));
+            head.is_advancing_from(4_800)
+        };
+        assert_eq!([0, 99, 100, 199, 200].map(&mut sounds_at), [false, false, true, true, false]);
+        head.set_moving(false);
+        head.advance(&clock, 9_600, start + ms(150));
+        assert!(!head.is_advancing_from(4_800));
     }
 
     #[test]
@@ -190,14 +201,14 @@ mod tests {
         let (clock, start) = clock();
         let mut head = PlayHead::new();
         head.set_moving(true);
-        clock.record(0, start, None);
+        clock.record(0, start);
         head.advance(&clock, 4_800, start + ms(10));
         head.set_moving(false);
         assert_eq!(head.advance(&clock, 4_800, start + ms(80)), 480);
         clock.forget();
         head.set_moving(true);
         assert_eq!(head.advance(&clock, 4_800, start + ms(5_000)), 480, "it waits for the output to start again");
-        clock.record(4_800, start + ms(5_090), None);
+        clock.record(4_800, start + ms(5_090));
         assert_eq!(head.advance(&clock, 9_600, start + ms(5_010)), 960);
     }
 
@@ -206,7 +217,7 @@ mod tests {
         let clock = HeardClock::new(44_100);
         let start = Instant::now();
         let frames = 44_100 * 86_400 * 30 + 17;
-        clock.record(frames, start, None);
-        assert_eq!(clock.heard_by(start + ms(1_000)), Some(frames + 44_100));
+        clock.record(frames, start);
+        assert_eq!(clock.heard_by(start + ms(1_000)), Some(frames as i64 + 44_100));
     }
 }

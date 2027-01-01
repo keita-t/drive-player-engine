@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Accuracy, Fixture, cleanness, fixtures, largest_difference, read_from, signal};
+use common::{Accuracy, Fixture, cleanness, fixtures, largest_difference, read_all, signal};
 use drive_player_engine::{
     AudioOutput, AudioStream, ByteOrigin, ByteSource, Config, Engine, Event, Item, LocalFile, OutputError, Phase,
     PlaybackError, SoundSource, StreamSpec,
@@ -149,7 +149,7 @@ fn halves() -> Vec<(Fixture, Fixture)> {
 fn two_halves_make_the_whole_again_in_every_format() {
     for (first, second) in halves() {
         let heard = Player::new(first.rate, false).play_both([first.origin(), second.origin()]);
-        let decoded = [&first, &second].map(|half| read_from(&mut *half.open(), 0).unwrap()).concat();
+        let decoded = [&first, &second].map(|half| read_all(&mut *half.open()).unwrap()).concat();
         assert!(heard == decoded, "{} and its other half: something was added, lost or changed", first.file);
 
         // Where they meet it is as close to the uncut signal as a codec is that knows only one of them.
@@ -299,9 +299,12 @@ fn a_file_that_is_not_there_is_a_failure() {
     assert!(error.to_string().starts_with("the bytes could not be read"), "{error}");
 }
 
+/// Where an engine is found once there is one.
+type Slot = Arc<Mutex<Option<Arc<Engine>>>>;
+
 /// Bytes whose cancelling and closing ask the engine something, as a host's might that has a lock of its own.
 struct Asking {
-    engine: Arc<Mutex<Option<Arc<Engine>>>>,
+    engine: Slot,
     asked: Arc<Mutex<u32>>,
 }
 
@@ -335,12 +338,40 @@ impl Drop for Asking {
     }
 }
 
-struct AskingOrigin(Arc<Mutex<Option<Arc<Engine>>>>, Arc<Mutex<u32>>);
+struct AskingOrigin(Slot, Arc<Mutex<u32>>);
+
+impl AskingOrigin {
+    fn asking(&self) -> Asking {
+        Asking { engine: self.0.clone(), asked: self.1.clone() }
+    }
+}
 
 impl ByteOrigin for AskingOrigin {
     fn source(&self) -> Arc<dyn ByteSource> {
-        Arc::new(Asking { engine: self.0.clone(), asked: self.1.clone() })
+        Arc::new(self.asking())
     }
+}
+
+impl Drop for AskingOrigin {
+    fn drop(&mut self) {
+        self.asking().ask();
+    }
+}
+
+#[test]
+fn an_item_that_is_refused_may_call_the_engine_back() {
+    let (slot, asked) = (Slot::default(), Arc::new(Mutex::new(0)));
+    let output = Recording { spec: stereo(44_100), real_time: false, heard: Arc::default() };
+    let engine = Arc::new(Engine::new(Config::default(), FfmpegOpener, output, |_| ()));
+    *slot.lock().unwrap() = Some(engine.clone());
+    let old = engine.load(Item::new(StuckOrigin), true);
+    engine.load(Item::new(StuckOrigin), true);
+    let (sender, done) = mpsc::channel();
+    let item = Item::new(AskingOrigin(slot.clone(), asked.clone()));
+    thread::spawn(move || sender.send(engine.set_next(old, item).is_err()).unwrap());
+    assert!(done.recv_timeout(LONG / 4).expect("it is stuck"), "it is not the current one any more");
+    assert!(*asked.lock().unwrap() > 0);
+    *slot.lock().unwrap() = None;
 }
 
 #[test]

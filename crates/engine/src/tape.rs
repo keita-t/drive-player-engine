@@ -36,8 +36,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-/// Bits of a frame number that the shared word keeps. A tape holds less than half of what they can tell apart, so the
-/// full number follows from any recent one ([`widen`]).
+/// Bits of a frame number that the shared word keeps. They tell twice as many apart as a tape can hold, so the full number
+/// follows from any recent one ([`widen`]).
 const INDEX_BITS: u32 = 24;
 const INDEX_MASK: u64 = (1 << INDEX_BITS) - 1;
 
@@ -48,8 +48,9 @@ const EDITION_SHIFT: u32 = 2 * INDEX_BITS;
 const EDITION_MASK: u64 = 0x7fff;
 const OPEN_SHIFT: u32 = 63;
 
-/// Which of the tape's versions something is about. Every cut begins a new one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Which of the tape's versions something is about. Every cut begins a new one, and a tape that takes the place of another
+/// goes on counting where that one stopped ([`TapeEditor::cut_after`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Edition(u16);
 
 impl Edition {
@@ -93,10 +94,9 @@ impl Word {
     }
 }
 
-/// The frame number closest to `near` whose low bits are `index`.
-fn widen(index: u64, near: u64) -> u64 {
-    let ahead = index.wrapping_sub(near) & INDEX_MASK;
-    if ahead <= INDEX_MASK / 2 { near + ahead } else { near.saturating_sub(INDEX_MASK + 1 - ahead) }
+/// The first frame number from `past` on whose low bits are `index`.
+fn widen(index: u64, past: u64) -> u64 {
+    past + (index.wrapping_sub(past) & INDEX_MASK)
 }
 
 struct Tape {
@@ -274,37 +274,53 @@ pub(crate) struct TapeEditor {
 
 impl TapeEditor {
     /// How far the tape is claimed and how far it is written, as full frame numbers.
-    fn ends(&self, word: Word) -> (u64, u64) {
-        let claimed = widen(word.claimed, self.tape.released.load(Ordering::Acquire));
+    fn ends(&self) -> (u64, u64) {
+        // In this order: what was released before the word was read had been claimed by then, and so lies behind that.
+        let released = self.tape.released.load(Ordering::Acquire);
+        let word = Word::unpack(self.tape.word.load(Ordering::Acquire));
+        let claimed = widen(word.claimed, released);
         (claimed, claimed + word.unread() as u64)
+    }
+
+    /// How many frames the tape can hold.
+    pub fn capacity(&self) -> usize {
+        self.tape.frames()
     }
 
     /// The first frame the output has not taken.
     pub fn claimed(&self) -> u64 {
-        self.ends(Word::unpack(self.tape.word.load(Ordering::Acquire))).0
+        self.ends().0
     }
 
     /// The first frame that is not written.
     pub fn written(&self) -> u64 {
-        self.ends(Word::unpack(self.tape.word.load(Ordering::Acquire))).1
+        self.ends().1
     }
 
     /// Cuts off everything the output has not taken, and closes the tape to it.
     pub fn cut_unread(&self) -> Cut {
+        self.cut_everything(Edition::next)
+    }
+
+    /// The same for a new tape, whose first edition is the one after `last`. So nobody who was still busy with the tape
+    /// before it can be taken to speak about this one.
+    pub fn cut_after(&self, last: Edition) -> Cut {
+        self.cut_everything(|_| last.next())
+    }
+
+    fn cut_everything(&self, edition: impl Fn(Edition) -> Edition) -> Cut {
         let cut = self.change(|word, claimed, _| {
-            Some(Word { written: claimed, edition: word.edition.next(), open: false, ..word })
+            Some(Word { written: claimed, edition: edition(word.edition), open: false, ..word })
         });
         cut.expect("the claimed end can always be cut at")
     }
 
-    /// Cuts off everything from `frame` on, or nothing when the output has gone past it. What comes before plays on.
-    pub fn cut_at(&self, frame: u64) -> Option<Cut> {
+    /// Cuts off everything from `first` on, or from where the output is if it has gone past that, or nothing if it has gone
+    /// past `last` as well. What comes before plays on.
+    pub fn cut_between(&self, first: u64, last: u64) -> Option<Cut> {
         self.change(|word, claimed, written| {
-            (claimed <= frame && frame <= written).then(|| Word {
-                written: frame,
-                edition: word.edition.next(),
-                ..word
-            })
+            let frame = first.max(claimed);
+            (frame <= last && frame <= written).then(|| Word { written: frame, edition: word.edition.next(), ..word })
         })
     }
 
@@ -321,13 +337,15 @@ impl TapeEditor {
     /// Puts `next` in place of the word it was given, along with the claimed and the written end it stands for, unless it
     /// declines. Says where the tape then ends.
     fn change(&self, next: impl Fn(Word, u64, u64) -> Option<Word>) -> Option<Cut> {
+        // In this order, as in `ends`.
+        let released = self.tape.released.load(Ordering::Acquire);
         let mut word = self.tape.word.load(Ordering::Acquire);
         loop {
             let now = Word::unpack(word);
-            let (claimed, written) = self.ends(now);
-            let next = next(now, claimed, written)?;
+            let claimed = widen(now.claimed, released);
+            let next = next(now, claimed, claimed + now.unread() as u64)?;
             match self.tape.word.compare_exchange_weak(word, next.pack(), Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(Cut { frame: widen(next.written & INDEX_MASK, claimed), edition: next.edition }),
+                Ok(_) => return Some(Cut { frame: widen(next.written, claimed), edition: next.edition }),
                 Err(changed) => word = changed,
             }
         }
@@ -499,11 +517,30 @@ mod tests {
         let (mut writer, mut reader, editor) = open_tape(2, 8);
         writer.write(&numbered(0, 8)).unwrap();
         read(&mut reader, 5);
-        assert_eq!(editor.cut_at(4), None);
+        assert_eq!(editor.cut_between(4, 4), None);
         assert_eq!(writer.write(&[]), Ok(0), "a refused cut does not disturb the writer");
-        writer.resume(editor.cut_at(6).unwrap());
+        writer.resume(editor.cut_between(6, 6).unwrap());
         assert_eq!(read(&mut reader, 8).0, Claim { from: 5, frames: 1 }, "what comes before a cut plays on");
-        assert_eq!(editor.cut_at(7), None, "nothing is written there any more");
+        assert_eq!(editor.cut_between(7, 7), None, "nothing is written there any more");
+    }
+
+    #[test]
+    fn a_cut_gives_way_to_the_reader_up_to_its_last_frame() {
+        let (mut writer, mut reader, editor) = open_tape(2, 8);
+        writer.write(&numbered(0, 8)).unwrap();
+        read(&mut reader, 5);
+        assert_eq!(editor.cut_between(2, 4), None);
+        assert_eq!(editor.cut_between(2, 7).map(|cut| cut.frame), Some(5));
+        assert_eq!(editor.written(), 5);
+    }
+
+    #[test]
+    fn a_new_tape_has_no_edition_of_the_one_before() {
+        let (mut old_writer, _, old) = open_tape(1, 8);
+        let last = old.cut_unread();
+        old_writer.resume(last);
+        let (_, _, new) = tape(1, 8);
+        assert_ne!(new.cut_after(last.edition).edition, old_writer.edition());
     }
 
     #[test]
@@ -518,15 +555,28 @@ mod tests {
         assert_eq!(editor.claimed(), 3 << INDEX_BITS);
         writer.write(&[0.0; 10]).unwrap();
         assert_eq!(editor.written(), (3 << INDEX_BITS) + 10);
-        assert_eq!(editor.cut_at((3 << INDEX_BITS) + 4).map(|cut| cut.frame), Some((3 << INDEX_BITS) + 4));
+        let frame = (3 << INDEX_BITS) + 4;
+        assert_eq!(editor.cut_between(frame, frame).map(|cut| cut.frame), Some(frame));
     }
 
     #[test]
-    fn a_number_is_widened_to_the_closest_one() {
-        let near = 5 << INDEX_BITS;
-        assert_eq!(widen(3, near), near + 3);
-        assert_eq!(widen(INDEX_MASK, near), near - 1);
-        assert_eq!(widen(7, 7), 7);
+    fn the_largest_tape_can_be_full() {
+        let (mut writer, mut reader, editor) = open_tape(1, MAX_FRAMES);
+        writer.write(&vec![0.0; MAX_FRAMES]).unwrap();
+        assert_eq!((editor.claimed(), editor.written()), (0, MAX_FRAMES as u64));
+        let end = MAX_FRAMES as u64;
+        assert_eq!(editor.cut_between(end, end).map(|cut| cut.frame), Some(end));
+        reader.read(&mut vec![0.0; MAX_FRAMES]);
+        assert_eq!(editor.cut_unread().frame, end);
+    }
+
+    #[test]
+    fn a_number_is_widened_to_the_first_one_from_there() {
+        let past = 5 << INDEX_BITS;
+        assert_eq!(widen(3, past), past + 3);
+        assert_eq!(widen(3, past + 3), past + 3);
+        assert_eq!(widen(2, past + 3), past + INDEX_MASK + 3);
+        assert_eq!(widen(MAX_FRAMES as u64, past), past + MAX_FRAMES as u64);
     }
 }
 
@@ -576,7 +626,7 @@ mod model {
             let (mut writer, mut reader, editor) = open_tape(1, 4);
             writer.write(&[1.0, 2.0]).unwrap();
             let cutting = thread::spawn(move || {
-                let cut = editor.cut_at(1);
+                let cut = editor.cut_between(1, 1);
                 if let Some(cut) = cut {
                     writer.resume(cut);
                     writer.write(&[3.0]).unwrap();
@@ -594,6 +644,36 @@ mod model {
             let claim = reader.read(&mut out);
             heard.extend_from_slice(&out[..claim.frames]);
             assert_eq!(heard, if granted { [1.0, 3.0] } else { [1.0, 2.0] });
+        });
+    }
+
+    /// The reader against a cut that gives way to it: what was taken is heard as it was, and everything from there on anew.
+    #[test]
+    fn cutting_wherever_the_reader_is() {
+        loom::model(|| {
+            let (mut writer, mut reader, editor) = open_tape(1, 4);
+            writer.write(&[0.0, 1.0, 2.0]).unwrap();
+            let cutting = thread::spawn(move || {
+                let cut = editor.cut_between(1, 3).unwrap();
+                writer.resume(cut);
+                let anew: Vec<f32> = (cut.frame..4).map(|frame| 10.0 + frame as f32).collect();
+                writer.write(&anew).unwrap();
+                cut.frame as usize
+            });
+            let mut heard = Vec::new();
+            let mut read = |reader: &mut TapeReader| {
+                let mut out = [0.0; 2];
+                let claim = reader.read(&mut out);
+                heard.extend_from_slice(&out[..claim.frames]);
+            };
+            read(&mut reader);
+            read(&mut reader);
+            let cut = cutting.join().unwrap();
+            read(&mut reader);
+            read(&mut reader);
+            assert!((1..=3).contains(&cut));
+            assert_eq!(heard[..cut], [0.0, 1.0, 2.0][..cut]);
+            assert_eq!(heard[cut..], [10.0, 11.0, 12.0, 13.0][cut..]);
         });
     }
 
