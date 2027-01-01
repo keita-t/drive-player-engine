@@ -414,8 +414,10 @@ impl Studio {
 
     /// The output's device is gone, and [`unplug`](Self::unplug) comes only later.
     pub fn break_output(&mut self) {
-        if let Some((_, clock)) = self.sound.take() {
+        if let Some((mut sound, clock)) = self.sound.take() {
             clock.end(self.desk.now);
+            // A callback that was under way goes on, and says when its sound would have been heard.
+            sound.fill(&mut [0.0; 2 * PERIOD_FRAMES], self.desk.now);
         }
         self.device.clear();
         self.running = false;

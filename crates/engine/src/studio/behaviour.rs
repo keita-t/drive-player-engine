@@ -820,3 +820,21 @@ fn time_ends_with_the_output_and_not_when_that_is_noticed() {
     studio.pass_until(phase(Phase::Ended));
     assert_eq!(beginnings(studio.sound()), [(1, 0)]);
 }
+
+#[test]
+fn what_follows_and_breaks_off_in_its_first_moments_is_told_of_at_once() {
+    let mut studio = Studio::new();
+    let first = studio.load(TestMedia::new(1, 30 * SECOND).item(), true);
+    let broken = TestMedia { broken_at: Some(20), ..TestMedia::new(2, SECOND) };
+    studio.set_next(first, broken.item()).unwrap();
+    // It is opened 20 s before the end.
+    studio.pass_until(|studio| studio.snapshot().position >= ms(10_100));
+    assert_eq!(studio.story(), ["opened 1", "started 1", "opened 2", "failed 2"]);
+
+    // As the current item it is heard as far as it goes.
+    studio.load(broken.item(), true);
+    let before = studio.heard.len();
+    studio.pass_until(phase(Phase::Failed));
+    let after: Vec<_> = studio.heard[before..].iter().copied().filter(|heard| *heard != Heard::Silence).collect();
+    assert_eq!(after, frames(2, 0..20));
+}

@@ -162,7 +162,7 @@ impl SoundSource {
             self.gaps.add(claim.from, self.silence);
             self.silence = 0;
         }
-        self.clock.record(claim.from, at, &self.gaps);
+        self.clock.record(claim.from..claim.from + claim.frames as u64, at, &self.gaps);
         self.silence += (asked - claim.frames) as u64;
     }
 
@@ -209,10 +209,11 @@ mod tests {
     use super::*;
     use crate::tape::tape;
 
-    /// However often the sound breaks off within what the output takes ahead of time, each part of it is heard when it is.
-    #[test]
-    fn the_clock_knows_every_interruption_that_is_still_to_be_heard() {
-        const RATE: u32 = 1_000;
+    const RATE: u32 = 1_000;
+
+    /// Has an output take `bits` bits of sound, with silence after each to make it 30 ms, before any of it is heard. Says for
+    /// each millisecond how many frames the clock says were heard, and how many it should.
+    fn listen_to_bits(bits: usize, length: impl Fn(usize) -> usize) -> Vec<(u64, u64)> {
         let spec = StreamSpec { sample_rate: RATE, channels: 1, latency: Duration::ZERO };
         let (mut writer, reader, editor) = tape(1, 1_024);
         let clock = Arc::new(HeardClock::new(RATE));
@@ -221,21 +222,37 @@ mod tests {
         writer.resume(editor.cut_unread());
         editor.open();
 
-        // Of every 30 ms the first 20 - n are sound, all taken before the first is heard.
         let start = Instant::now() + Duration::from_secs(1);
         let (mut heard, mut frames) = (Vec::new(), 0);
-        for n in 0..10 {
-            let length = 20 - n;
+        for n in 0..bits {
+            let length = length(n);
             writer.write(&vec![0.5; length]).unwrap();
             sound.fill(&mut [0.0; 30], start + Duration::from_millis(30 * n as u64));
             heard.extend((0..30).map(|at| frames + at.min(length as u64)));
             frames += length as u64;
         }
-        let all = frames;
-        for (at, frames) in heard.into_iter().enumerate() {
-            let hearing = clock.hearing(start + Duration::from_millis(at as u64)).unwrap();
-            // The line goes on behind the last sound. How much there is of that the tape knows.
-            assert_eq!(hearing.frames.min(all), frames, "after {at} ms");
+        let clock = |at: usize| clock.hearing(start + Duration::from_millis(at as u64)).unwrap().frames;
+        heard.into_iter().enumerate().map(|(at, heard)| (clock(at), heard)).collect()
+    }
+
+    #[test]
+    fn the_clock_knows_every_interruption_that_is_still_to_be_heard() {
+        for (at, (clock, heard)) in listen_to_bits(32, |n| 20 - n % 10).into_iter().enumerate() {
+            assert_eq!(clock, heard, "after {at} ms");
+        }
+    }
+
+    /// More interruptions than the clock keeps: only the sound between the first ones of them is counted late.
+    #[test]
+    fn too_many_interruptions_never_make_the_clock_run_ahead() {
+        const BITS: usize = 50;
+        for (at, (clock, heard)) in listen_to_bits(BITS, |n| 20 - n % 10).into_iter().enumerate() {
+            let bit = at / 30;
+            if bit == 0 || bit > BITS - 32 {
+                assert_eq!(clock, heard, "after {at} ms");
+            } else {
+                assert!(clock <= heard, "{clock} frames instead of {heard} after {at} ms");
+            }
         }
     }
 }

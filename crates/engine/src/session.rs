@@ -522,19 +522,20 @@ impl Session {
                 }
                 track.entry = voice.start();
                 track.info = Some(info.clone());
+                // The current one is heard up to there. What is to come next does not come, and there may be time for
+                // something else.
+                let failure = if is_current { None } else { voice.take_failure() };
                 track.stage = Stage::Open(voice);
                 self.events.push(Event::Opened { playing: id, info });
-                if is_current { self.record_current() } else { self.join_next() }
+                match failure {
+                    Some(error) => self.fail_next(PlaybackError::Media(Arc::new(error))),
+                    None if is_current => self.record_current(),
+                    None => self.join_next(),
+                }
             }
             Err(error) => {
                 let error = PlaybackError::Media(Arc::new(error));
-                if is_current {
-                    self.fail_current(error);
-                } else {
-                    let gone = self.next.take();
-                    self.retire(gone);
-                    self.events.push(Event::Failed { playing: id, error });
-                }
+                if is_current { self.fail_current(error) } else { self.fail_next(error) }
             }
         }
         self.tick(now);
@@ -748,7 +749,7 @@ impl Session {
     /// Moves on by one change of phase or playing, if what has been written and heard by `now` makes for one.
     fn advance(&mut self, now: Instant) -> bool {
         let (Some(deck), Some(current)) = (&mut self.deck, &mut self.current) else { return false };
-        let heard = deck.head.advance(&deck.clock, deck.tape.claimed(), now);
+        let heard = deck.head.advance(&deck.clock, now);
         let Some(from) = current.from else { return false };
         match self.phase {
             Phase::Buffering => {
@@ -885,6 +886,16 @@ impl Session {
         let gone = self.next.take();
         self.retire(gone);
         Ok(())
+    }
+
+    /// What was to come next does not come.
+    fn fail_next(&mut self, error: PlaybackError) {
+        let Some(next) = self.next.take() else {
+            self.retire(error);
+            return;
+        };
+        self.events.push(Event::Failed { playing: next.id, error });
+        self.retire(next);
     }
 
     fn fail_current(&mut self, error: PlaybackError) {

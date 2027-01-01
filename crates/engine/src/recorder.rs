@@ -81,6 +81,11 @@ impl Voice {
         }
     }
 
+    /// What is known to go wrong within its first moments.
+    pub fn take_failure(&mut self) -> Option<MediaError> {
+        self.then.take_if(|then| then.is_err())?.err()
+    }
+
     /// As [`AudioReader::read`].
     fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
         if let Some(first) = self.first.pop_front() {

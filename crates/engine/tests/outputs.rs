@@ -8,7 +8,7 @@ use std::{
 
 use drive_player_engine::{
     AudioOutput, AudioReader, AudioStream, ByteOrigin, ByteSource, Config, Engine, Event, Item, Length, MediaError,
-    MediaInfo, MediaOpener, OutputAlarm, OutputError, PcmBlock, SoundSource, Speaker, StreamSpec,
+    MediaInfo, MediaOpener, OutputAlarm, OutputError, PcmBlock, Phase, SoundSource, Speaker, StreamSpec,
 };
 
 /// Bytes and media that are never there. Before it is opened, an item needs an output already.
@@ -202,4 +202,94 @@ fn what_a_broken_stream_never_played_is_not_skipped_however_late_that_is_seen_to
     engine.load(Item::new(Counting), true);
     let wait = || first_samples.recv_timeout(Duration::from_secs(10)).expect("no stream was started");
     assert_eq!((wait(), wait()), (0.0, 0.0));
+}
+
+/// An output whose first stream cannot be started, the first time or when it is to go on, and takes its time to go away.
+/// It notices only after it took sound, and not at once.
+struct Unstartable {
+    streams: u32,
+    /// How often its first stream can be started.
+    starts: u32,
+    first_samples: mpsc::Sender<f32>,
+}
+
+struct Starting {
+    sound: SoundSource,
+    starts: Option<u32>,
+    first_samples: mpsc::Sender<f32>,
+}
+
+impl AudioStream for Starting {
+    fn start(&mut self) -> Result<(), OutputError> {
+        if let Some(starts) = self.starts.as_mut().filter(|starts| **starts > 0) {
+            *starts -= 1;
+            return Ok(());
+        }
+        let mut samples = [0.0; 2 * RATE as usize / 5];
+        self.sound.fill(&mut samples, Instant::now() + Duration::from_millis(20));
+        self.first_samples.send(samples[0]).unwrap();
+        if self.starts.is_none() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        Err(OutputError::new("it does not start"))
+    }
+
+    fn stop(&mut self) -> Result<(), OutputError> {
+        Ok(())
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if self.starts.is_some() {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+}
+
+impl AudioOutput for Unstartable {
+    fn spec(&mut self) -> Result<StreamSpec, OutputError> {
+        Ok(StreamSpec { sample_rate: RATE, channels: 2, latency: Duration::from_millis(200) })
+    }
+
+    fn open(&mut self, sound: SoundSource) -> Result<Box<dyn AudioStream>, OutputError> {
+        self.streams += 1;
+        let starts = (self.streams == 1).then_some(self.starts);
+        Ok(Box::new(Starting { sound, starts, first_samples: self.first_samples.clone() }))
+    }
+}
+
+#[test]
+fn what_a_stream_took_that_did_not_start_is_not_skipped() {
+    for starts in [0, 1] {
+        let ((sender, first_samples), (told, events)) = (mpsc::channel(), mpsc::channel());
+        let output = Unstartable { streams: 0, starts, first_samples: sender };
+        let engine = Engine::new(Config::default(), Counting, output, move |event| told.send(event).unwrap());
+        let wait_for = |wanted: Phase, playing: bool| loop {
+            let event = events.recv_timeout(Duration::from_secs(10)).expect("it never came to that");
+            if matches!(event, Event::StateChanged { phase, play_requested } if (phase, play_requested) == (wanted, playing))
+            {
+                break;
+            }
+        };
+        let wait = || first_samples.recv_timeout(Duration::from_secs(10)).expect("no stream was started");
+        let playing = engine.load(Item::new(Counting), true);
+        wait_for(Phase::Ready, true);
+        if starts == 0 {
+            // It never worked. So the playing fails, and another try begins with the same frame.
+            assert_eq!(wait(), 0.0);
+            wait_for(Phase::Failed, true);
+            let position = engine.snapshot().position;
+            assert_eq!(position, Duration::ZERO);
+            engine.seek(playing, position).unwrap();
+        } else {
+            engine.pause();
+            wait_for(Phase::Ready, false);
+            std::thread::sleep(Duration::from_millis(50));
+            engine.play();
+            assert_eq!(wait(), 0.0);
+        }
+        assert_eq!(wait(), 0.0, "after {starts} starts");
+    }
 }

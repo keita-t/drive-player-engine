@@ -101,31 +101,49 @@ whatever_happens! {
     time_goes_on_at_any_rate_2: MANY_RATES, 60..120;
 }
 
-/// **Someone who watches the position.** While it is said to advance it does, by as much as time does, and while something is
-/// said to be playing it does not stand still for long.
+/// **Someone who watches the position.** While it is said to advance it does, by as much as time does; while it is not, it
+/// stands still; and while something is said to be playing that does not last long.
 #[derive(Default)]
 struct Watcher {
     last: Option<Snapshot>,
     /// For how many periods nothing has moved.
     still: usize,
+    early: Duration,
+    /// Whether to compare with the next moment. For the session that one is over then, so nobody can ask about this one.
+    looks_ahead: bool,
 }
 
 impl Watcher {
+    /// Compares with what a host would draw a moment after `now`, without asking again.
+    fn look_ahead(studio: &mut Studio, now: &Snapshot, about: &str) {
+        let moment = Duration::from_millis(1);
+        let then = studio.session(|session, time| session.snapshot(time + moment));
+        if then.playing == now.playing && then.phase == now.phase && then.advancing == now.advancing {
+            let expected = if now.advancing { now.position + moment } else { now.position };
+            assert_eq!(then.position, expected, "{about}: a moment after {now:?}");
+        }
+    }
+
     fn watch(&mut self, studio: &mut Studio, about: &str) {
         let now = studio.snapshot();
+        if self.looks_ahead {
+            Self::look_ahead(studio, &now, about);
+        }
         let last = self.last.replace(now.clone()).filter(|last| last.playing == now.playing);
         if last.is_none() {
             self.still = 0;
         }
         if let Some(last) = last {
-            let is_unbroken = !studio.heard[studio.heard.len() - PERIOD_FRAMES..].contains(&Heard::Silence);
+            let is_unbroken = studio.early == self.early
+                && !studio.heard[studio.heard.len() - PERIOD_FRAMES..].contains(&Heard::Silence);
             if last.advancing && now.advancing && is_unbroken {
                 assert_eq!(now.position - last.position, PERIOD, "{about}: it does not advance");
             }
             let moves = now.advancing || now.position != last.position || now.phase != last.phase;
             self.still = if moves { 0 } else { self.still + 1 };
         }
-        let patience = studio.latency_frames / PERIOD_FRAMES + 2;
+        self.early = studio.early;
+        let patience = studio.latency_frames / PERIOD_FRAMES + 3;
         let is_playing = now.phase == Phase::Ready && now.play_requested;
         assert!(
             !is_playing || studio.stalled || studio.broken || self.still <= patience,
@@ -140,6 +158,8 @@ impl Watcher {
 fn run(seed: u64, rates: &[u32]) {
     let can_tell = rates == ONE_RATE;
     let mut dice = Dice(seed);
+    // What the output says about its time changes by a few milliseconds. Then the position is not exactly what is heard.
+    let wavers = !can_tell && dice.roll(2) == 0;
     let mut studio = Studio::with_latency(Duration::from_millis(dice.roll(25) * 10));
     let mut known: Vec<Known> = Vec::new();
     // Playings that were said to follow, and then were not to.
@@ -176,7 +196,8 @@ fn run(seed: u64, rates: &[u32]) {
     let id = studio.load(first, true);
     known.push(Known { id, media, start });
     let mut next: Option<PlayingId> = None;
-    let (mut listener, mut watcher) = (Listener::default(), Watcher::default());
+    let mut listener = Listener::default();
+    let mut watcher = Watcher { looks_ahead: !can_tell, ..Watcher::default() };
 
     for _ in 0..40 {
         let playing = studio.snapshot().playing;
@@ -256,6 +277,9 @@ fn run(seed: u64, rates: &[u32]) {
         }
         watcher.last = None;
         for _ in 0..dice.roll(120) {
+            if wavers {
+                studio.early = Duration::from_millis(dice.roll(6));
+            }
             studio.pass();
             let about = format!("seed {seed} at {:?}", studio.time());
             watcher.watch(&mut studio, &about);

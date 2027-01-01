@@ -415,11 +415,16 @@ impl Control {
 
     fn operate(&mut self, step: DeviceStep) {
         let Some(running) = &mut self.stream else { return };
+        let begun = Instant::now();
         let outcome = match step {
             DeviceStep::Start => running.stream.start(),
             DeviceStep::Stop => running.stream.stop(),
             DeviceStep::Flush => running.stream.flush(),
         };
+        if outcome.is_err() {
+            // Before the stream goes, and as of when it was asked: either may take a while, and nothing is heard meanwhile.
+            running.clock.end(begun);
+        }
         match (outcome, step) {
             (Ok(()), DeviceStep::Start) => {
                 running.running = true;
