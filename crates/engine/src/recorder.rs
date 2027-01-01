@@ -11,7 +11,6 @@
 
 use std::{
     collections::VecDeque,
-    mem,
     sync::{Condvar, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -29,9 +28,6 @@ use crate::{
 /// How much of its sound a voice has read before it is anyone's turn. The conversion looks ahead by 36 frames of the lower of
 /// the two rates, which is less than this for any rate there is.
 pub(crate) const FIRST_MOMENTS: Duration = Duration::from_millis(10);
-
-/// Silence in place of missing frames is written in runs of this many.
-const SILENCE: u64 = 4_096;
 
 /// The opened media of one playing.
 pub(crate) struct Voice {
@@ -66,14 +62,13 @@ impl Voice {
 
     /// Nothing that goes wrong here matters before the sound comes to that place.
     fn read_first_moments(&mut self) {
-        let channels = self.info().speakers.len();
-        let enough = self.start + duration_to_frames(FIRST_MOMENTS, self.info().sample_rate);
-        let mut read_to = self.start;
-        while read_to < enough && self.then.is_none() {
+        let enough = duration_to_frames(FIRST_MOMENTS, self.info().sample_rate) as usize * self.info().speakers.len();
+        let mut samples = 0;
+        while samples < enough && self.then.is_none() {
             let mut block = PcmBlock::default();
             match self.reader.read(&mut block) {
                 Ok(true) => {
-                    read_to = block.start + (block.samples.len() / channels) as u64;
+                    samples += block.samples.len();
                     self.first.push_back(block);
                 }
                 end => self.then = Some(end),
@@ -265,69 +260,35 @@ struct Part {
     mixer: Mixer,
     /// Where it ends, once it is written to its end.
     seam: Option<Seam>,
-    /// The block that was read is still to be written, after the silence before it.
-    held: bool,
     /// The voice has to be rewound before it can be read: its reader is somewhere else, or nobody knows where, because it
     /// failed.
     astray: bool,
 }
 
-enum Sound {
-    Block,
-    Silence(usize),
-    End,
-}
-
 impl Part {
     fn new(voice: Voice) -> Self {
-        Self { voice, mixer: Mixer::Pass, seam: None, held: false, astray: false }
+        Self { voice, mixer: Mixer::Pass, seam: None, astray: false }
     }
 
     /// Gets ready to be written from its start.
     fn rewind(&mut self, channels: usize) {
         self.mixer = Mixer::new(&self.voice.info().speakers, channels);
         self.seam = None;
-        // With a block held the reader is already past that, wherever the voice is.
-        self.astray |= mem::take(&mut self.held) || self.voice.at != self.voice.start;
+        self.astray |= self.voice.at != self.voice.start;
         self.voice.at = self.voice.start;
     }
 
-    /// The next of its sound, without a break: frames that are missing are made up for by silence, and frames that come
-    /// twice are left out, so that on the tape a second of its time is always a second.
-    fn read(&mut self, block: &mut PcmBlock) -> Result<Sound, MediaError> {
-        if mem::take(&mut self.astray)
-            && let Err(failure) = self.voice.rewind()
-        {
-            self.astray = true;
-            return Err(failure);
+    /// As [`AudioReader::read`].
+    fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
+        if self.astray {
+            self.voice.rewind()?;
         }
-        let channels = self.voice.info().speakers.len();
-        loop {
-            if !mem::take(&mut self.held) {
-                match self.voice.read(block) {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(Sound::End),
-                    Err(failure) => {
-                        self.astray = true;
-                        return Err(failure);
-                    }
-                }
-            }
-            let missing = block.start.saturating_sub(self.voice.at);
-            if missing > 0 {
-                self.held = true;
-                let silence = missing.min(SILENCE);
-                self.voice.at += silence;
-                return Ok(Sound::Silence(silence as usize));
-            }
-            let frames = (block.samples.len() / channels) as u64;
-            let repeated = self.voice.at - block.start;
-            if repeated < frames {
-                block.samples.drain(..repeated as usize * channels);
-                self.voice.at = block.start + frames;
-                return Ok(Sound::Block);
-            }
+        let more = self.voice.read(block);
+        self.astray = more.is_err();
+        if let Ok(true) = more {
+            self.voice.at += (block.samples.len() / self.voice.info().speakers.len()) as u64;
         }
+        more
     }
 }
 
@@ -374,17 +335,11 @@ impl Recorder {
         let Some(part) = part else { return Step::Idle };
         let channels = usize::from(desk.spec.channels);
         let failure = match part.read(&mut self.block) {
-            Ok(Sound::Block) => {
+            Ok(true) => {
                 desk.converter.push(part.mixer.mix(&self.block.samples, &mut self.mixed), &mut self.ready);
                 return Step::Worked;
             }
-            Ok(Sound::Silence(frames)) => {
-                self.mixed.clear();
-                self.mixed.resize(frames * channels, 0.0);
-                desk.converter.push(&self.mixed, &mut self.ready);
-                return Step::Worked;
-            }
-            Ok(Sound::End) => None,
+            Ok(false) => None,
             Err(failure) => Some(failure),
         };
 
@@ -449,7 +404,7 @@ impl Recorder {
             Turn::Current => self.current.as_ref()?,
             Turn::Next => self.next.as_ref()?,
         };
-        let has_some = part.held || part.astray || !part.voice.first.is_empty() || part.voice.then.is_some();
+        let has_some = part.astray || !part.voice.first.is_empty() || part.voice.then.is_some();
         (self.done == self.ready.len() && !has_some).then_some(part.voice.id)
     }
 

@@ -248,8 +248,6 @@ struct Track {
     length: Option<Duration>,
     /// Whether that is its length, and not an estimate that it may outlast.
     length_is_exact: bool,
-    /// Whether it was counted. Then it stays, whatever the media states when it is opened again.
-    length_is_counted: bool,
     /// The position its sound on the tape begins with.
     entry: Duration,
     /// Whether that was chosen after the item was given, so that the item's own start does not count any more.
@@ -272,7 +270,6 @@ impl Track {
             info: None,
             length: None,
             length_is_exact: false,
-            length_is_counted: false,
             sought: false,
             from: None,
             end: None,
@@ -294,7 +291,6 @@ impl Track {
         track.info = self.info.clone();
         track.length = self.length;
         track.length_is_exact = self.length_is_exact;
-        track.length_is_counted = self.length_is_counted;
         track.started = self.started;
         track
     }
@@ -306,7 +302,8 @@ impl Track {
         let position = self.entry + frames_to_duration(frame.min(until).saturating_sub(from), rate);
         // Once it is counted, the length also holds for an entry that turned out to lie past it. Until then it is only what
         // the media states, and what can be heard is there whatever that is.
-        if self.length_is_counted { self.within(position) } else { position }
+        let is_counted = self.end.as_ref().is_some_and(|end| end.failure.is_none());
+        if is_counted { self.within(position) } else { position }
     }
 
     /// `position`, or the end of the media if that is known to come before it.
@@ -479,7 +476,7 @@ impl Session {
                 .deck
                 .as_ref()
                 .zip(current)
-                .is_some_and(|(deck, current)| current.from.is_some_and(|from| deck.head.is_sounding_from(from)));
+                .is_some_and(|(deck, current)| current.from.is_some_and(|from| deck.head.is_advancing_from(from)));
         let position = at(|deck| deck.head.heard());
         Snapshot {
             taken_at: now,
@@ -513,10 +510,8 @@ impl Session {
         match outcome {
             Ok(mut voice) => {
                 let info = Arc::new(voice.info().clone());
-                if !track.length_is_counted {
-                    track.length = info.length.frames().map(|frames| frames_to_duration(frames, info.sample_rate));
-                    track.length_is_exact = matches!(info.length, Length::Exact(_));
-                }
+                track.length = info.length.frames().map(|frames| frames_to_duration(frames, info.sample_rate));
+                track.length_is_exact = matches!(info.length, Length::Exact(_));
                 if track.sought {
                     voice.start_at(track.within(track.entry));
                 }
@@ -569,7 +564,7 @@ impl Session {
         };
         if !failed {
             track.length = Some(end);
-            (track.length_is_exact, track.length_is_counted) = (true, true);
+            track.length_is_exact = true;
         }
         track.end = Some(End { seam, until, failure });
 
@@ -689,6 +684,13 @@ impl Session {
         self.deck.as_ref().map_or(0, |deck| deck.tape.claimed())
     }
 
+    /// How many frames of the tape have been heard, if the listener is in the current item.
+    #[cfg(test)]
+    pub fn heard(&self) -> Option<u64> {
+        let (deck, from) = self.deck.as_ref().zip(self.current.as_ref()?.from)?;
+        Some(deck.head.heard()).filter(|heard| *heard > from)
+    }
+
     /// Whether the recorder is to say so whenever it has written something.
     pub fn is_waiting_for_sound(&self) -> bool {
         self.phase == Phase::Buffering
@@ -749,7 +751,7 @@ impl Session {
     /// Moves on by one change of phase or playing, if what has been written and heard by `now` makes for one.
     fn advance(&mut self, now: Instant) -> bool {
         let (Some(deck), Some(current)) = (&mut self.deck, &mut self.current) else { return false };
-        let heard = deck.head.advance(&deck.clock, now);
+        let heard = deck.head.advance(&deck.clock, deck.tape.claimed(), now);
         let Some(from) = current.from else { return false };
         match self.phase {
             Phase::Buffering => {

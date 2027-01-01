@@ -97,6 +97,9 @@ struct Counting;
 
 const RATE: u32 = 48_000;
 
+/// How many frames the outputs below take at once.
+const TAKEN: usize = RATE as usize / 5;
+
 impl ByteOrigin for Counting {
     fn source(&self) -> Arc<dyn ByteSource> {
         Arc::new(Self)
@@ -145,7 +148,6 @@ impl AudioReader for Counter {
 
     fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
         let end = (self.at + 1_000).min(10 * u64::from(RATE));
-        block.start = self.at;
         block.samples.clear();
         block.samples.extend((self.at..end).flat_map(|frame| [frame as f32; 2]));
         self.at = end;
@@ -168,7 +170,7 @@ struct Breaking {
 
 impl AudioStream for Breaking {
     fn start(&mut self) -> Result<(), OutputError> {
-        let mut samples = [0.0; 2 * RATE as usize / 5];
+        let mut samples = [0.0; 2 * TAKEN];
         self.sound.fill(&mut samples, Instant::now() + Duration::from_millis(20));
         self.first_samples.send(samples[0]).unwrap();
         if self.breaks {
@@ -195,13 +197,14 @@ impl AudioOutput for BreakingAtOnce {
 }
 
 #[test]
-fn what_a_broken_stream_never_played_is_not_skipped_however_late_that_is_seen_to() {
+fn no_more_is_skipped_than_a_broken_stream_had_taken() {
     let (sender, first_samples) = mpsc::channel();
     let output = BreakingAtOnce { streams: 0, first_samples: sender };
     let engine = Engine::new(Config::default(), Counting, output, |_| ());
     engine.load(Item::new(Counting), true);
     let wait = || first_samples.recv_timeout(Duration::from_secs(10)).expect("no stream was started");
-    assert_eq!((wait(), wait()), (0.0, 0.0));
+    assert_eq!(wait(), 0.0);
+    assert!((0.0..=TAKEN as f32).contains(&wait()));
 }
 
 /// An output whose first stream cannot be started, the first time or when it is to go on, and takes its time to go away.
@@ -225,7 +228,7 @@ impl AudioStream for Starting {
             *starts -= 1;
             return Ok(());
         }
-        let mut samples = [0.0; 2 * RATE as usize / 5];
+        let mut samples = [0.0; 2 * TAKEN];
         self.sound.fill(&mut samples, Instant::now() + Duration::from_millis(20));
         self.first_samples.send(samples[0]).unwrap();
         if self.starts.is_none() {
@@ -261,7 +264,7 @@ impl AudioOutput for Unstartable {
 }
 
 #[test]
-fn what_a_stream_took_that_did_not_start_is_not_skipped() {
+fn a_stream_that_does_not_start_is_replaced_if_it_ever_worked() {
     for starts in [0, 1] {
         let ((sender, first_samples), (told, events)) = (mpsc::channel(), mpsc::channel());
         let output = Unstartable { streams: 0, starts, first_samples: sender };
@@ -277,19 +280,16 @@ fn what_a_stream_took_that_did_not_start_is_not_skipped() {
         let playing = engine.load(Item::new(Counting), true);
         wait_for(Phase::Ready, true);
         if starts == 0 {
-            // It never worked. So the playing fails, and another try begins with the same frame.
+            // So the playing fails, and can be tried again.
             assert_eq!(wait(), 0.0);
             wait_for(Phase::Failed, true);
-            let position = engine.snapshot().position;
-            assert_eq!(position, Duration::ZERO);
-            engine.seek(playing, position).unwrap();
+            engine.seek(playing, engine.snapshot().position).unwrap();
         } else {
             engine.pause();
             wait_for(Phase::Ready, false);
-            std::thread::sleep(Duration::from_millis(50));
             engine.play();
             assert_eq!(wait(), 0.0);
         }
-        assert_eq!(wait(), 0.0, "after {starts} starts");
+        assert!((0.0..=TAKEN as f32).contains(&wait()), "after {starts} starts");
     }
 }

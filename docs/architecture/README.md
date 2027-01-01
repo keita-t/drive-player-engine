@@ -43,7 +43,7 @@ flowchart TB
 | 口 | 内容 | 実装するもの |
 |---|---|---|
 | `ByteOrigin` / `ByteSource` | ファイルの中身を、位置を指定して読む。URL、認証、cache は実装側の都合で、エンジンは関知しない | アプリ。ローカルファイル用の `LocalFile` は中核にある |
-| `MediaOpener` / `AudioReader` | バイト列を開き、番号の付いた音声 frame の列として返す | `crates/ffmpeg` の `FfmpegOpener` |
+| `MediaOpener` / `AudioReader` | バイト列を開き、一続きの音声 frame として返す | `crates/ffmpeg` の `FfmpegOpener` |
 | `AudioOutput` / `AudioStream` | 自分のペースで音を受け取り、鳴らす。サンプルレートとチャンネル数は出力側が決める | 結合層。PC 用は `crates/cpal` の `CpalOutput` |
 
 複数のデコードライブラリを併用する場合は、内容に応じて開く相手を選ぶ `MediaOpener` を一つ書けばよく、中核は変わらない。

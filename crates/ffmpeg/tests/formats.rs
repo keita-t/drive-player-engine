@@ -4,7 +4,7 @@ mod common;
 
 use std::{fs, io, sync::Arc};
 
-use common::{Accuracy, BrokenOff, cleanness, fixtures, largest_difference, open, read_from};
+use common::{Accuracy, BrokenOff, cleanness, fixtures, largest_difference, open, read_all};
 use drive_player_engine::{ByteOrigin, Length, LocalFile, MediaError, PcmBlock, Speaker};
 
 /// A little more than half a step of 16 and of 8 bits.
@@ -20,7 +20,7 @@ fn every_format_gives_back_the_frames_that_went_in_and_no_others() {
         assert_eq!(info.speakers, [Speaker::FrontLeft, Speaker::FrontRight], "{}", fixture.file);
         assert_eq!(info.length, Length::Exact(fixture.frames), "{}", fixture.file);
 
-        let samples = read_from(&mut *reader, 0).unwrap();
+        let samples = read_all(&mut *reader).unwrap();
         let signal = fixture.signal();
         assert_eq!(samples.len() as u64 / 2, fixture.frames, "{}", fixture.file);
         let worst = largest_difference(&samples, &signal);
@@ -39,14 +39,14 @@ fn every_format_gives_back_the_frames_that_went_in_and_no_others() {
 #[test]
 fn a_seek_gives_the_same_frames_as_playing_up_to_there() {
     for fixture in fixtures() {
-        let all = read_from(&mut *fixture.open(), 0).unwrap();
+        let all = read_all(&mut *fixture.open()).unwrap();
         let mut reader = fixture.open();
         let end = fixture.frames;
         // Back and forth, so that no target profits from the one before.
         for target in [end / 2, 0, end - 1, 1, end / 3, end * 9 / 10, 1_152, end / 5] {
             let at = reader.seek(target).unwrap_or_else(|error| panic!("{} to frame {target}: {error}", fixture.file));
             assert_eq!(at, target, "{}", fixture.file);
-            let rest = read_from(&mut *reader, target).unwrap_or_else(|error| panic!("{}: {error}", fixture.file));
+            let rest = read_all(&mut *reader).unwrap_or_else(|error| panic!("{}: {error}", fixture.file));
             let expected = &all[target as usize * 2..];
             assert_eq!(rest.len(), expected.len(), "{} from frame {target}", fixture.file);
             let worst = largest_difference(&rest, expected);
@@ -65,7 +65,7 @@ fn past_the_end_there_is_nothing() {
             assert!(!reader.read(&mut PcmBlock::default()).unwrap(), "{} at frame {target}", fixture.file);
         }
         reader.seek(0).unwrap();
-        assert_eq!(read_from(&mut *reader, 0).unwrap().len() as u64, fixture.frames * 2, "{} again", fixture.file);
+        assert_eq!(read_all(&mut *reader).unwrap().len() as u64, fixture.frames * 2, "{} again", fixture.file);
     }
 }
 
@@ -89,11 +89,36 @@ fn bytes_that_stop_coming_are_a_failure_and_never_an_end() {
     }
 }
 
+/// What can be read of a damaged media comes one after the other. Nothing is promised about where it belongs, but that it
+/// comes to an end.
+#[test]
+fn a_damaged_stretch_is_passed_over() {
+    for fixture in fixtures() {
+        let mut bytes = fs::read(common::directory().join(&fixture.file)).unwrap();
+        let (size, mut noise) = (bytes.len(), 1_u32);
+        // Behind the headers, which are nearly half of the smallest files.
+        for byte in &mut bytes[size * 60 / 100..size * 70 / 100] {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (noise >> 24) as u8;
+        }
+        let readable = size as u64;
+        let mut reader = open(Arc::new(BrokenOff { bytes, readable })).unwrap();
+        let heard = read_all(&mut *reader).unwrap().len() as u64 / 2;
+        // The files are so short that a tenth of one can spoil a few blocks of a tenth of a second each.
+        let plausible = fixture.frames / 4..=fixture.frames + 4 * 1_152;
+        assert!(plausible.contains(&heard), "{}: {heard} frames", fixture.file);
+        for target in [fixture.frames / 2, fixture.frames * 9 / 10, 0] {
+            reader.seek(target).unwrap_or_else(|error| panic!("{} to frame {target}: {error}", fixture.file));
+            read_all(&mut *reader).unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_length_that_nothing_states_is_an_estimate() {
     let mut reader = open(LocalFile(common::directory().join("bare.mp3")).source()).unwrap();
     let Length::Estimated(estimate) = reader.info().length else { panic!("{:?}", reader.info().length) };
-    let frames = read_from(&mut *reader, 0).unwrap().len() as u64 / 2;
+    let frames = read_all(&mut *reader).unwrap().len() as u64 / 2;
     // What the encoder added is in it: there is no telling how much that is.
     assert!((30_011..30_011 + 4 * 1_152).contains(&frames), "{frames} frames");
     assert!(estimate.abs_diff(frames) < 2 * 1_152, "{estimate} instead of {frames}");
@@ -104,7 +129,7 @@ fn a_length_that_nothing_states_is_an_estimate() {
         assert!(!reader.read(&mut PcmBlock::default()).unwrap());
     }
     assert_eq!(reader.seek(frames / 2).unwrap(), frames / 2);
-    assert_eq!(read_from(&mut *reader, frames / 2).unwrap().len() as u64 / 2, frames - frames / 2);
+    assert_eq!(read_all(&mut *reader).unwrap().len() as u64 / 2, frames - frames / 2);
 }
 
 #[test]

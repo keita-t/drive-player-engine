@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Accuracy, Fixture, cleanness, fixtures, largest_difference, read_from, signal};
+use common::{Accuracy, Fixture, cleanness, fixtures, largest_difference, read_all, signal};
 use drive_player_engine::{
     AudioOutput, AudioStream, ByteOrigin, ByteSource, Config, Engine, Event, Item, LocalFile, OutputError, Phase,
     PlaybackError, SoundSource, StreamSpec,
@@ -149,7 +149,7 @@ fn halves() -> Vec<(Fixture, Fixture)> {
 fn two_halves_make_the_whole_again_in_every_format() {
     for (first, second) in halves() {
         let heard = Player::new(first.rate, false).play_both([first.origin(), second.origin()]);
-        let decoded = [&first, &second].map(|half| read_from(&mut *half.open(), 0).unwrap()).concat();
+        let decoded = [&first, &second].map(|half| read_all(&mut *half.open()).unwrap()).concat();
         assert!(heard == decoded, "{} and its other half: something was added, lost or changed", first.file);
 
         // Where they meet it is as close to the uncut signal as a codec is that knows only one of them.

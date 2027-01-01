@@ -55,7 +55,7 @@ impl FfmpegReader {
         let origin = if stream.start_time == AV_NOPTS_VALUE { 0 } else { stream.start_time };
         let mut numbering = Numbering::new(origin, stream.time_base, sample_rate);
         let mut ahead = PcmBlock::default();
-        let audible = fill(&mut ahead, first, &mut numbering)?;
+        let audible = fill(&mut ahead, first, &mut numbering)?.is_some();
 
         let codec = input.codec();
         // SAFETY: an open stream has codec parameters.
@@ -75,19 +75,19 @@ impl FfmpegReader {
         Ok(Self { input, decoder, info, numbering, preroll, ahead: audible.then_some(ahead) })
     }
 
-    /// Decodes the next frames into `block`; `false` at the end.
-    fn decode(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
+    /// Decodes the next frames into `block`, and says which number the first of them has; `None` at the end.
+    fn decode(&mut self, block: &mut PcmBlock) -> Result<Option<u64>, MediaError> {
         while let Some(frame) = self.decoder.next(&mut self.input)? {
             if frame.sample_rate as u32 != self.info.sample_rate
                 || frame.ch_layout.nb_channels as usize != self.info.speakers.len()
             {
                 return Err(MediaError::Unsupported("its rate or channels change on the way".into()));
             }
-            if fill(block, frame, &mut self.numbering)? {
-                return Ok(true);
+            if let Some(number) = fill(block, frame, &mut self.numbering)? {
+                return Ok(Some(number));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Goes to `from` and decodes up to `target`, and says where that led: to `target`, or to the end of the media if that
@@ -101,16 +101,15 @@ impl FfmpegReader {
         let channels = self.info.speakers.len();
         let mut block = PcmBlock::default();
         let (mut landed, mut end) = (None, None);
-        while self.decode(&mut block)? {
-            let landed = *landed.get_or_insert(block.start);
-            let block_end = block.start + (block.samples.len() / channels) as u64;
+        while let Some(start) = self.decode(&mut block)? {
+            let landed = *landed.get_or_insert(start);
+            let block_end = start + (block.samples.len() / channels) as u64;
             if block_end <= target {
                 end = Some(block_end);
                 continue;
             }
-            let early = target.saturating_sub(block.start);
+            let early = target.saturating_sub(start);
             block.samples.drain(..early as usize * channels);
-            block.start += early;
             self.ahead = Some(block);
             return Ok((landed <= target).then_some(target));
         }
@@ -137,7 +136,7 @@ impl AudioReader for FfmpegReader {
         for back in [0, second, 10 * second, frame as i64] {
             match self.land(from - back, frame) {
                 Ok(Some(at)) => return Ok(at),
-                // Going on from there is better than nothing. What is missing in between is silence.
+                // Going on from there is better than nothing.
                 Ok(None) => outcome = Ok(frame),
                 Err(error @ MediaError::Io(_)) => return Err(error),
                 Err(error) => outcome = Err(error),
@@ -152,16 +151,17 @@ impl AudioReader for FfmpegReader {
                 *block = ahead;
                 Ok(true)
             }
-            None => self.decode(block),
+            None => Ok(self.decode(block)?.is_some()),
         }
     }
 }
 
-/// Puts what was decoded into `block`, with its number, and says whether any of it is part of the audio.
+/// Puts what was decoded into `block`, and says which number the first of it has; `None` if nothing of it is part of the
+/// audio.
 ///
 /// Usually the decoder has already cut off an encoder's delay, on the demuxer's word. But some demuxers say so only when
 /// a media is opened and not after going back to its beginning, so anything numbered before the first frame is cut here.
-fn fill(block: &mut PcmBlock, frame: &AVFrame, numbering: &mut Numbering) -> Result<bool, MediaError> {
+fn fill(block: &mut PcmBlock, frame: &AVFrame, numbering: &mut Numbering) -> Result<Option<u64>, MediaError> {
     block.samples.clear();
     if !samples::append(frame, &mut block.samples) {
         return Err(MediaError::Unsupported(format!("its samples are in an unknown format ({})", frame.format)));
@@ -169,8 +169,7 @@ fn fill(block: &mut PcmBlock, frame: &AVFrame, numbering: &mut Numbering) -> Res
     let number = numbering.number(frame.pts, frame.nb_samples as u64);
     let before = number.min(0).unsigned_abs() as usize * frame.ch_layout.nb_channels as usize;
     block.samples.drain(..before.min(block.samples.len()));
-    block.start = number.max(0) as u64;
-    Ok(!block.samples.is_empty())
+    Ok((!block.samples.is_empty()).then_some(number.max(0) as u64))
 }
 
 /// How long the audio is, as far as the container knows.

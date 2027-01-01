@@ -454,16 +454,6 @@ fn commands_about_another_playing_change_nothing() {
 }
 
 #[test]
-fn frames_the_media_lacks_are_silence_in_their_place() {
-    let mut studio = Studio::new();
-    studio.load(TestMedia { hole: Some((2_000, 1_777)), ..TestMedia::new(1, SECOND) }.item(), true);
-    studio.pass_until(phase(Phase::Ended));
-    let expected = [frames(1, 0..2_000), vec![Heard::Silence; 1_777], frames(1, 3_777..SECOND)].concat();
-    assert_eq!(studio.sound(), expected);
-    assert_eq!(studio.snapshot().position, ms(1_000));
-}
-
-#[test]
 fn a_length_that_was_only_estimated_limits_nothing() {
     let mut studio = Studio::new();
     let playing = studio
@@ -487,24 +477,6 @@ fn a_length_that_is_stated_wrongly_does_not_hold_the_position() {
     studio.pass_until(phase(Phase::Ended));
     let snapshot = studio.snapshot();
     assert_eq!((snapshot.position, snapshot.duration), (ms(12_000), Some(ms(12_000))));
-}
-
-#[test]
-fn a_length_that_was_counted_is_not_forgotten() {
-    let mut studio = Studio::new();
-    let media = TestMedia { stated: Some(Length::Exact(SECOND)), ..TestMedia::new(1, 3 * SECOND) };
-    let playing = studio.load(media.item(), true);
-    studio.pass_until(phase(Phase::Ended));
-    // Without an output it fails, and is opened again after that.
-    studio.unplug();
-    studio.no_output = true;
-    studio.seek(playing, ms(500)).unwrap();
-    studio.pass();
-    assert_eq!(studio.phase(), Phase::Failed);
-    studio.no_output = false;
-    studio.seek(playing, ms(2_500)).unwrap();
-    studio.pass_until(phase(Phase::Ended));
-    assert_eq!(beginnings(studio.sound()), [(1, 0), (1, SECOND * 5 / 2)]);
 }
 
 #[test]
@@ -690,22 +662,6 @@ fn what_is_opened_in_the_last_moment_sounds_as_if_it_had_been_there() {
 }
 
 #[test]
-fn a_seek_to_where_missing_frames_end_loses_nothing_after_them() {
-    for steps in 0..12 {
-        let mut studio = Studio::new();
-        studio.stalled = true;
-        let playing = studio.load(TestMedia { hole: Some((1_000, 1_000)), ..TestMedia::new(1, SECOND) }.item(), true);
-        studio.pass();
-        // For a moment the recorder holds the frames after the hole, and has to write the silence before them first.
-        studio.record_steps(steps);
-        studio.seek(playing, ms(250)).unwrap();
-        studio.stalled = false;
-        studio.pass_until(phase(Phase::Ended));
-        assert_eq!(studio.sound(), frames(1, 2_000..SECOND), "after {steps} steps");
-    }
-}
-
-#[test]
 fn the_end_stays_the_end_when_the_output_is_lost() {
     let mut studio = Studio::new();
     let playing = studio.load(TestMedia::new(1, SECOND).item(), true);
@@ -807,21 +763,6 @@ fn an_item_comes_to_its_end_even_if_what_follows_does_not_come() {
 }
 
 #[test]
-fn time_ends_with_the_output_and_not_when_that_is_noticed() {
-    let mut studio = Studio::with_latency(ms(150));
-    studio.load(TestMedia::new(1, 3 * SECOND).item(), true);
-    studio.pass_time(ms(1_000));
-    studio.break_output();
-    let position = studio.snapshot().position;
-    studio.pass_time(ms(500));
-    let snapshot = studio.snapshot();
-    assert_eq!((snapshot.position, snapshot.advancing), (position, false));
-    studio.unplug();
-    studio.pass_until(phase(Phase::Ended));
-    assert_eq!(beginnings(studio.sound()), [(1, 0)]);
-}
-
-#[test]
 fn what_follows_and_breaks_off_in_its_first_moments_is_told_of_at_once() {
     let mut studio = Studio::new();
     let first = studio.load(TestMedia::new(1, 30 * SECOND).item(), true);
@@ -837,4 +778,44 @@ fn what_follows_and_breaks_off_in_its_first_moments_is_told_of_at_once() {
     studio.pass_until(phase(Phase::Failed));
     let after: Vec<_> = studio.heard[before..].iter().copied().filter(|heard| *heard != Heard::Silence).collect();
     assert_eq!(after, frames(2, 0..20));
+}
+
+#[test]
+fn what_is_skipped_when_an_output_breaks_is_no_more_than_it_had_taken() {
+    let latency = ms(150);
+    let mut studio = Studio::with_latency(latency);
+    studio.load(TestMedia::new(1, 3 * SECOND).item(), true);
+    studio.pass_time(ms(1_000));
+    let position = studio.snapshot().position;
+    studio.break_output();
+    // Nobody sees to it for a while.
+    studio.pass_time(ms(500));
+    studio.unplug();
+    let resumed = studio.snapshot().position;
+    assert!((position..=position + latency).contains(&resumed), "from {position:?} to {resumed:?}");
+    studio.pass_until(phase(Phase::Ended));
+    let resumed = duration_to_frames(resumed, RATE);
+    assert_eq!(beginnings(studio.sound()), [(1, 0), (1, resumed)]);
+}
+
+#[test]
+fn an_interruption_holds_the_position_back_and_is_made_up_for() {
+    let latency = ms(300);
+    let mut studio = Studio::with_latency(latency);
+    studio.load(TestMedia::new(1, 40 * SECOND).item(), true);
+    studio.pass_time(ms(1_000));
+    // The sound comes in bits for a while, once what was prepared is used up, and then as it should.
+    studio.recorder_pace = Some(40);
+    let mut lag = 0;
+    for _ in 0..2_500 {
+        studio.pass();
+        if let Some(heard) = studio.said_to_be_heard() {
+            assert!(heard <= studio.heard_to, "{heard} frames instead of {}", studio.heard_to);
+            lag = lag.max(studio.heard_to - heard);
+        }
+    }
+    assert!((1..=duration_to_frames(latency, RATE)).contains(&lag), "{lag} frames behind");
+    studio.recorder_pace = None;
+    studio.pass_time(ms(1_500));
+    assert_eq!(studio.said_to_be_heard(), Some(studio.heard_to));
 }

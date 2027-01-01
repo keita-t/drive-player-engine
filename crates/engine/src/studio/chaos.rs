@@ -27,14 +27,6 @@ struct Known {
 }
 
 impl Known {
-    /// `frame`, or the next one there is.
-    fn from(&self, frame: u64) -> u64 {
-        match self.media.hole {
-            Some((from, count)) if (from..from + count).contains(&frame) => from + count,
-            _ => frame,
-        }
-    }
-
     /// The first frame that cannot be heard any more.
     fn end(&self) -> u64 {
         // One that stumbles may fail anywhere.
@@ -69,11 +61,11 @@ impl Listener {
                         );
                     }
                     let begun = known.iter().rev().find(|known| known.media.number == media).unwrap();
-                    assert_eq!(frame, begun.from(begun.start), "{about}: {begun:?} does not begin with its start");
+                    assert_eq!(frame, begun.start, "{about}: {begun:?} does not begin with its start");
                     *begun
                 }
             };
-            self.next = Some((playing, playing.from(frame + 1)));
+            self.next = Some((playing, frame + 1));
         }
     }
 }
@@ -101,13 +93,17 @@ whatever_happens! {
     time_goes_on_at_any_rate_2: MANY_RATES, 60..120;
 }
 
+/// How far ahead the watcher looks.
+const A_MOMENT: Duration = Duration::from_millis(1);
+
 /// **Someone who watches the position.** While it is said to advance it does, by as much as time does; while it is not, it
 /// stands still; and while something is said to be playing that does not last long.
 #[derive(Default)]
 struct Watcher {
     last: Option<Snapshot>,
-    /// For how many periods nothing has moved.
+    /// For how many periods nothing has moved, neither the position nor what the output has taken.
     still: usize,
+    taken: u64,
     early: Duration,
     /// Whether to compare with the next moment. For the session that one is over then, so nobody can ask about this one.
     looks_ahead: bool,
@@ -116,10 +112,9 @@ struct Watcher {
 impl Watcher {
     /// Compares with what a host would draw a moment after `now`, without asking again.
     fn look_ahead(studio: &mut Studio, now: &Snapshot, about: &str) {
-        let moment = Duration::from_millis(1);
-        let then = studio.session(|session, time| session.snapshot(time + moment));
+        let then = studio.session(|session, time| session.snapshot(time + A_MOMENT));
         if then.playing == now.playing && then.phase == now.phase && then.advancing == now.advancing {
-            let expected = if now.advancing { now.position + moment } else { now.position };
+            let expected = if now.advancing { now.position + A_MOMENT } else { now.position };
             assert_eq!(then.position, expected, "{about}: a moment after {now:?}");
         }
     }
@@ -135,14 +130,19 @@ impl Watcher {
         }
         if let Some(last) = last {
             let is_unbroken = studio.early == self.early
+                && studio.is_undisturbed()
                 && !studio.heard[studio.heard.len() - PERIOD_FRAMES..].contains(&Heard::Silence);
             if last.advancing && now.advancing && is_unbroken {
                 assert_eq!(now.position - last.position, PERIOD, "{about}: it does not advance");
             }
-            let moves = now.advancing || now.position != last.position || now.phase != last.phase;
+            let taken = mem::replace(&mut self.taken, studio.taken());
+            let moves =
+                now.advancing || now.position != last.position || now.phase != last.phase || taken != self.taken;
             self.still = if moves { 0 } else { self.still + 1 };
         }
         self.early = studio.early;
+        // The last that was taken is heard after as long as the output holds sound. While more comes in bits, with an
+        // interruption after each, the position may wait for all of them.
         let patience = studio.latency_frames / PERIOD_FRAMES + 3;
         let is_playing = now.phase == Phase::Ready && now.play_requested;
         assert!(
@@ -181,10 +181,6 @@ fn run(seed: u64, rates: &[u32]) {
         }
         if dice.roll(6) == 0 {
             media.stuck_at = Some(dice.roll(frames + 1));
-        }
-        if dice.roll(6) == 0 {
-            let from = dice.roll(frames + 1);
-            media.hole = Some((from, dice.roll(frames - from + 1)));
         }
         // What a length that is not the real one makes of a start is another matter.
         let start = if media.stated.is_none() && dice.roll(6) == 0 { dice.roll(frames + 100) } else { 0 };
@@ -242,20 +238,31 @@ fn run(seed: u64, rates: &[u32]) {
                         // Only the opening tells what is past the end.
                         frame = frame.min(stated);
                     }
-                    listener.next = Some((current, current.from(frame)));
+                    listener.next = Some((current, frame));
                 }
             }
             8 => studio.pause(),
             9 | 10 => studio.play(),
             _ => match dice.roll(6) {
                 0 => {
-                    let before = studio.snapshot().position;
-                    if dice.roll(2) == 0 {
+                    let before = studio.snapshot();
+                    let is_late = dice.roll(2) == 0;
+                    if is_late {
                         studio.break_output();
                         studio.pass_time(PERIOD * dice.roll(30) as u32);
                     }
                     studio.unplug();
-                    assert_eq!(studio.snapshot().position, before, "seed {seed}: the output is lost");
+                    let after = studio.snapshot();
+                    if !is_late {
+                        assert_eq!(after.position, before.position, "seed {seed}: the output is lost");
+                    }
+                    // It goes on from where it says it is. That is not exactly where the listener was if there was an
+                    // interruption just then, or if nobody saw to the output at once.
+                    let current = known.iter().find(|known| Some(known.id) == after.playing);
+                    let opened = current.filter(|_| after.info.is_some());
+                    if opened.is_some() || after.playing != before.playing {
+                        listener.next = opened.map(|opened| (*opened, duration_to_frames(after.position, RATE)));
+                    }
                     if dice.roll(2) == 0 && studio.desk.session.borrow().needs_output() {
                         studio.open_output();
                     }
@@ -282,6 +289,9 @@ fn run(seed: u64, rates: &[u32]) {
             }
             studio.pass();
             let about = format!("seed {seed} at {:?}", studio.time());
+            if !wavers {
+                check_what_is_heard(&studio, if can_tell { Duration::ZERO } else { A_MOMENT }, &about);
+            }
             watcher.watch(&mut studio, &about);
             if can_tell {
                 check_position(&mut studio, &known, &revoked, seed);
@@ -306,10 +316,32 @@ fn run(seed: u64, rates: &[u32]) {
     }
 }
 
+/// The engine knows how much was heard. Before an interruption it may fall behind, by no more than what the output holds, and
+/// it never is ahead.
+fn check_what_is_heard(studio: &Studio, looked_ahead: Duration, about: &str) {
+    let (Some(said), false) = (studio.said_to_be_heard(), studio.broken) else { return };
+    let (heard, latency) = (studio.heard_to, studio.latency_frames.max(PERIOD_FRAMES));
+    // If it was asked about a later time, and then playback was stopped, it has gone as far as that.
+    assert!(
+        said <= heard + duration_to_frames(looked_ahead, RATE),
+        "{about}: {said} frames are said to be heard, and {heard} were"
+    );
+    assert!(
+        heard.saturating_sub(said) <= latency as u64,
+        "{about}: {said} frames are said to be heard, and {heard} were"
+    );
+    if studio.is_undisturbed() && looked_ahead.is_zero() {
+        assert_eq!(said, heard, "{about}");
+    }
+}
+
 /// The frame that is heard is one of the current playing, at the position it is said to be at.
 fn check_position(studio: &mut Studio, known: &[Known], revoked: &[PlayingId], seed: u64) {
     let snapshot = studio.snapshot();
     let Some(Heard::Frame(media, frame)) = studio.heard.last().copied() else { return };
+    if !studio.is_undisturbed() {
+        return;
+    }
     let time = studio.time();
     let playing =
         snapshot.playing.unwrap_or_else(|| panic!("seed {seed} at {time:?}: heard media {media} and nothing plays"));
@@ -318,7 +350,7 @@ fn check_position(studio: &mut Studio, known: &[Known], revoked: &[PlayingId], s
     let position = duration_to_frames(snapshot.position, RATE);
     if current.media.number != media {
         // The last frame of an item is heard, and the one that follows is the current one already.
-        let is_last = |before: &Known| before.media.number == media && before.from(frame + 1) >= before.end();
+        let is_last = |before: &Known| before.media.number == media && frame + 1 >= before.end();
         assert!(known.iter().any(is_last), "seed {seed} at {time:?}: media {media} is heard, and not {playing:?}");
         // Before it is open nobody knows whether it reaches as far as the start it was given.
         if snapshot.info.is_some() {

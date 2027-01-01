@@ -389,10 +389,8 @@ impl Control {
         let clock = Arc::new(HeardClock::new(spec.sample_rate));
         let frames = duration_to_frames(self.buffer + spec.latency, spec.sample_rate) as usize;
         let (writer, reader, editor) = tape(usize::from(spec.channels), frames);
-        let (shared, heard) = (Arc::downgrade(&self.shared), clock.clone());
+        let shared = Arc::downgrade(&self.shared);
         let alarm = OutputAlarm::new(move || {
-            // At once, since it may take this thread a while to see to it, and time does not stand still until then.
-            heard.end(Instant::now());
             if let Some(shared) = shared.upgrade() {
                 // An older stream may say so as late as this, and is not to hide that the newer one did.
                 shared.lost_stream.fetch_max(number, Ordering::AcqRel);
@@ -415,16 +413,11 @@ impl Control {
 
     fn operate(&mut self, step: DeviceStep) {
         let Some(running) = &mut self.stream else { return };
-        let begun = Instant::now();
         let outcome = match step {
             DeviceStep::Start => running.stream.start(),
             DeviceStep::Stop => running.stream.stop(),
             DeviceStep::Flush => running.stream.flush(),
         };
-        if outcome.is_err() {
-            // Before the stream goes, and as of when it was asked: either may take a while, and nothing is heard meanwhile.
-            running.clock.end(begun);
-        }
         match (outcome, step) {
             (Ok(()), DeviceStep::Start) => {
                 running.running = true;

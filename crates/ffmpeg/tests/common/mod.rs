@@ -88,12 +88,10 @@ pub fn open(bytes: Arc<dyn ByteSource>) -> Result<Box<dyn AudioReader>, MediaErr
     FfmpegOpener.open(bytes, size)
 }
 
-/// Everything `reader` still has, which has to follow without a break from `frame` on.
-pub fn read_from(reader: &mut dyn AudioReader, frame: u64) -> Result<Vec<f32>, MediaError> {
-    let channels = reader.info().speakers.len() as u64;
+/// Everything `reader` still has.
+pub fn read_all(reader: &mut dyn AudioReader) -> Result<Vec<f32>, MediaError> {
     let (mut block, mut all) = (PcmBlock::default(), Vec::new());
     while reader.read(&mut block)? {
-        assert_eq!(block.start, frame + all.len() as u64 / channels, "a block does not follow the one before");
         assert!(!block.samples.is_empty(), "a block without frames");
         all.extend_from_slice(&block.samples);
     }

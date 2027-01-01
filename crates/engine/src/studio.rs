@@ -62,8 +62,6 @@ pub(crate) struct TestMedia {
     pub unopenable: bool,
     /// The length it says it has, if that is not the one it has.
     pub stated: Option<Length>,
-    /// A run of frames that is missing in the middle.
-    pub hole: Option<(u64, u64)>,
     /// Whoever reads on from this frame waits until the bytes are cancelled.
     pub stuck_at: Option<u64>,
     /// The first time it is to go somewhere else it fails, and stays where it is.
@@ -79,7 +77,6 @@ impl TestMedia {
             broken_at: None,
             unopenable: false,
             stated: None,
-            hole: None,
             stuck_at: None,
             stumbles: false,
         }
@@ -170,6 +167,8 @@ pub(crate) struct TestReader {
     awaited: Awaited,
     info: MediaInfo,
     at: u64,
+    /// It failed. Until it is told where to go nobody knows where it is.
+    lost: bool,
 }
 
 /// Which playings' bytes do not come any further. Whoever asks for more of them waits until they are cancelled.
@@ -186,7 +185,7 @@ impl TestReader {
             bit_rate: None,
             length: media.stated.unwrap_or(Length::Exact(media.frames)),
         };
-        Self { media, bytes, playing, awaited, info, at: 0 }
+        Self { media, bytes, playing, awaited, info, at: 0, lost: false }
     }
 }
 
@@ -196,39 +195,37 @@ impl AudioReader for TestReader {
     }
 
     fn seek(&mut self, frame: u64) -> Result<u64, MediaError> {
+        self.lost = true;
         if mem::take(&mut self.media.stumbles) {
             return Err(io::Error::other(TestError(HostsOwn)).into());
         }
         self.awaited.lock().unwrap().retain(|(_, bytes)| !Arc::ptr_eq(bytes, &self.bytes));
         self.at = frame.min(self.media.frames);
+        self.lost = false;
         Ok(self.at)
     }
 
     fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
-        if let Some((from, count)) = self.media.hole
-            && (from..from + count).contains(&self.at)
-        {
-            self.at = from + count;
-        }
+        assert!(!mem::replace(&mut self.lost, true), "it is read from after it failed");
         self.bytes.read_at(0, &mut [])?;
         if self.media.broken_at.is_some_and(|broken| self.at >= broken) {
             return Err(io::Error::other(TestError(HostsOwn)).into());
         }
-        let hole = self.media.hole.map(|(from, _)| from).filter(|from| *from > self.at).unwrap_or(u64::MAX);
         let broken = self.media.broken_at.unwrap_or(u64::MAX);
         let stuck = self.media.stuck_at.filter(|stuck| *stuck > self.at).unwrap_or(u64::MAX);
-        let end = (self.at + BLOCK).min(self.media.frames).min(broken).min(stuck).min(hole);
+        let end = (self.at + BLOCK).min(self.media.frames).min(broken).min(stuck);
         if self.at >= end {
+            self.lost = false;
             return Ok(false);
         }
         if end == stuck {
             // These are the last frames there are.
             self.awaited.lock().unwrap().push((self.playing, self.bytes.clone()));
         }
-        block.start = self.at;
         block.samples.clear();
         block.samples.extend((self.at..end).map(|frame| (self.media.number * PER_MEDIA + frame) as f32 * UNIT));
         self.at = end;
+        self.lost = false;
         Ok(true)
     }
 }
@@ -288,6 +285,10 @@ pub(crate) struct Studio {
     latency_frames: usize,
     sound: Option<(SoundSource, Arc<HeardClock>)>,
     device: VecDeque<f32>,
+    /// Which frames of the tape these are. Silence is none.
+    device_frames: VecDeque<Option<u64>>,
+    /// How much of the tape has been heard: what the engine should say.
+    pub heard_to: u64,
     pub running: bool,
     /// The output broke, and nobody has seen to it yet: whoever would is busy with something else.
     pub broken: bool,
@@ -332,6 +333,8 @@ impl Studio {
             latency_frames: (latency.as_millis() as usize) * RATE as usize / 1_000,
             sound: None,
             device: VecDeque::new(),
+            device_frames: VecDeque::new(),
+            heard_to: 0,
             running: false,
             broken: false,
             early: Duration::ZERO,
@@ -407,6 +410,22 @@ impl Studio {
         self.desk.session.borrow().taken()
     }
 
+    /// How many frames of the tape have been heard, as the engine has it. `None` while it is not in the current item.
+    pub fn said_to_be_heard(&self) -> Option<u64> {
+        self.desk.session.borrow().heard()
+    }
+
+    /// Whether sound is being heard, and no interruption of it lies ahead within what the output holds.
+    pub fn is_undisturbed(&self) -> bool {
+        self.heard.last().is_some_and(|heard| *heard != Heard::Silence) && !self.device_frames.contains(&None)
+    }
+
+    /// The output throws away what it holds.
+    fn empty_device(&mut self) {
+        self.device.clear();
+        self.device_frames.clear();
+    }
+
     /// How many frames the output has taken that are not heard yet.
     pub fn held(&self) -> usize {
         self.device.len()
@@ -414,12 +433,8 @@ impl Studio {
 
     /// The output's device is gone, and [`unplug`](Self::unplug) comes only later.
     pub fn break_output(&mut self) {
-        if let Some((mut sound, clock)) = self.sound.take() {
-            clock.end(self.desk.now);
-            // A callback that was under way goes on, and says when its sound would have been heard.
-            sound.fill(&mut [0.0; 2 * PERIOD_FRAMES], self.desk.now);
-        }
-        self.device.clear();
+        self.sound = None;
+        self.empty_device();
         self.running = false;
         self.broken = true;
     }
@@ -428,7 +443,7 @@ impl Studio {
     pub fn unplug(&mut self) {
         self.broken = false;
         self.sound = None;
-        self.device.clear();
+        self.empty_device();
         self.running = false;
         self.session(Session::detach);
     }
@@ -460,7 +475,7 @@ impl Studio {
                         clock.forget();
                     }
                 }
-                Some(DeviceStep::Flush) => self.device.clear(),
+                Some(DeviceStep::Flush) => self.empty_device(),
                 None => {}
             }
             if !self.opening_stalled {
@@ -546,6 +561,7 @@ impl Studio {
     }
 
     fn open_output(&mut self) {
+        self.heard_to = 0;
         if self.no_output {
             self.session(|session, now| session.output_failed(OutputError::new("there is none"), now));
             return;
@@ -569,10 +585,14 @@ impl Studio {
             let mut period = vec![0.0; PERIOD_FRAMES];
             while self.device.len() < self.latency_frames.max(PERIOD_FRAMES) {
                 let held = Duration::from_secs(self.device.len() as u64) / RATE;
+                let from = self.taken();
                 let (sound, _) = self.sound.as_mut().expect("a running output has a source");
-                sound.fill(&mut period, self.desk.now + held - self.early);
+                let frames = sound.fill(&mut period, self.desk.now + held - self.early) as u64;
                 self.device.extend(&period);
+                self.device_frames.extend((0..PERIOD_FRAMES as u64).map(|n| (n < frames).then_some(from + n)));
             }
+            let last = self.device_frames.drain(..PERIOD_FRAMES).flatten().last();
+            self.heard_to = last.map_or(self.heard_to, |last| last + 1);
             self.heard.extend(self.device.drain(..PERIOD_FRAMES).map(Heard::from_sample));
         } else {
             self.heard.extend([Heard::Silence; PERIOD_FRAMES]);
