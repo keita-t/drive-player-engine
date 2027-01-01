@@ -233,9 +233,9 @@ impl Part {
     fn rewind(&mut self, channels: usize) {
         self.mixer = Mixer::new(&self.voice.info().speakers, channels);
         self.seam = None;
-        self.held = false;
         self.failure = None;
-        if self.voice.at != self.voice.start {
+        // With a block held the reader is already past that, wherever the voice is.
+        if std::mem::take(&mut self.held) || self.voice.at != self.voice.start {
             match self.voice.reader.seek(self.voice.start) {
                 // Less than that if the media ends before it, and then that is how long it is.
                 Ok(at) => self.voice.start = at,

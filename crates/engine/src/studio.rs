@@ -8,9 +8,9 @@ mod behaviour;
 mod chaos;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
-    io,
+    fmt, io,
     num::NonZeroU64,
     sync::{
         Arc, Mutex,
@@ -43,13 +43,16 @@ const BLOCK: u64 = 1_009;
 /// Sample values are whole multiples of this, which an `f32` holds exactly.
 const UNIT: f32 = 1.0 / 16_777_216.0;
 
-/// What tells media apart in the samples: frame `n` of media `m` has the value `m * 1_000_000 + n` units.
-const PER_MEDIA: u64 = 1_000_000;
+/// What tells media apart in the samples: frame `n` of media `m` has the value `m * 500_000 + n` units.
+const PER_MEDIA: u64 = 500_000;
+
+/// The highest number a media can have.
+pub(crate) const MEDIA_NUMBERS: u64 = 32;
 
 /// A media made of its own frame numbers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TestMedia {
-    /// From 1 to 15.
+    /// From 1 to [`MEDIA_NUMBERS`].
     pub number: u64,
     pub frames: u64,
     pub rate: u32,
@@ -80,10 +83,11 @@ impl TestMedia {
     }
 
     pub fn item(self) -> Item {
-        Item::new(TestOrigin(MEDIA.with_borrow_mut(|media| {
+        let media = MEDIA.with_borrow_mut(|media| {
             media.push(self);
             media.len() as u64 - 1
-        })))
+        });
+        Item::new(TestOrigin { media, _own: HostsOwn })
     }
 }
 
@@ -92,13 +96,46 @@ thread_local! {
     static MEDIA: RefCell<Vec<TestMedia>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// Whether the session is being used on this thread. With threads it would be locked.
+    static IN_SESSION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Part of everything that is the host's. The engine must not let go of that while it holds the session: what the host does
+/// then may need the session, too.
+#[derive(Debug)]
+struct HostsOwn;
+
+impl Drop for HostsOwn {
+    fn drop(&mut self) {
+        assert!(
+            std::thread::panicking() || !IN_SESSION.get(),
+            "something of the host's is let go of within the session"
+        );
+    }
+}
+
+/// Why the bytes of a [`TestMedia`] break off.
+#[derive(Debug)]
+struct TestError(#[allow(dead_code, reason = "it is there to be dropped")] HostsOwn);
+
+impl fmt::Display for TestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("as asked for")
+    }
+}
+
+impl std::error::Error for TestError {}
+
 /// Where the bytes of a [`TestMedia`] come from: its place among the test's media.
-#[derive(Clone, Copy)]
-struct TestOrigin(u64);
+struct TestOrigin {
+    media: u64,
+    _own: HostsOwn,
+}
 
 impl ByteOrigin for TestOrigin {
     fn source(&self) -> Arc<dyn ByteSource> {
-        Arc::new(TestBytes { media: self.0, cancelled: AtomicBool::new(false) })
+        Arc::new(TestBytes { media: self.media, cancelled: AtomicBool::new(false), _own: HostsOwn })
     }
 }
 
@@ -106,6 +143,7 @@ impl ByteOrigin for TestOrigin {
 struct TestBytes {
     media: u64,
     cancelled: AtomicBool,
+    _own: HostsOwn,
 }
 
 impl ByteSource for TestBytes {
@@ -167,7 +205,7 @@ impl AudioReader for TestReader {
         }
         self.bytes.read_at(0, &mut [])?;
         if self.media.broken_at.is_some_and(|broken| self.at >= broken) {
-            return Err(io::Error::from(io::ErrorKind::ConnectionReset).into());
+            return Err(io::Error::other(TestError(HostsOwn)).into());
         }
         let hole = self.media.hole.map(|(from, _)| from).filter(|from| *from > self.at).unwrap_or(u64::MAX);
         let broken = self.media.broken_at.unwrap_or(u64::MAX);
@@ -211,9 +249,24 @@ struct Desk {
     now: Instant,
 }
 
+impl Desk {
+    /// As the engine does it with its lock: what the session has no more use for is let go of afterwards.
+    fn session<T>(&self, change: impl FnOnce(&mut Session, Instant) -> T) -> T {
+        let (result, retired) = {
+            let mut session = self.session.borrow_mut();
+            IN_SESSION.set(true);
+            let result = change(&mut session, self.now);
+            IN_SESSION.set(false);
+            (result, session.take_retired())
+        };
+        drop(retired);
+        result
+    }
+}
+
 impl Director for Desk {
     fn written(&self, written: Written) -> Cue {
-        self.session.borrow_mut().written(written, self.now)
+        self.session(|session, now| session.written(written, now))
     }
 }
 
@@ -284,7 +337,7 @@ impl Studio {
     }
 
     fn session<T>(&mut self, change: impl FnOnce(&mut Session, Instant) -> T) -> T {
-        change(&mut self.desk.session.borrow_mut(), self.desk.now)
+        self.desk.session(change)
     }
 
     fn new_playing(&mut self) -> PlayingId {
@@ -358,13 +411,11 @@ impl Studio {
     pub fn settle(&mut self) {
         loop {
             self.session(Session::tick);
-            let retired = self.desk.session.borrow_mut().take_retired();
-            drop(retired);
-            let (opens, events, step, needs_output) = {
-                let mut session = self.desk.session.borrow_mut();
-                let step = session.device_step(self.running, self.desk.now);
+            let running = self.running;
+            let (opens, events, step, needs_output) = self.session(|session, now| {
+                let step = session.device_step(running, now);
                 (session.take_opens(), session.take_events(), step, session.needs_output())
-            };
+            });
             let mut busy = !opens.is_empty() || !events.is_empty() || step.is_some() || needs_output;
             self.opening.extend(opens);
             self.events.extend(events);

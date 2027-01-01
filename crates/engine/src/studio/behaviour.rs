@@ -490,6 +490,24 @@ fn a_length_that_is_stated_wrongly_does_not_hold_the_position() {
 }
 
 #[test]
+fn a_length_that_was_counted_is_not_forgotten() {
+    let mut studio = Studio::new();
+    let media = TestMedia { stated: Some(Length::Exact(SECOND)), ..TestMedia::new(1, 3 * SECOND) };
+    let playing = studio.load(media.item(), true);
+    studio.pass_until(phase(Phase::Ended));
+    // Without an output it fails, and is opened again after that.
+    studio.unplug();
+    studio.no_output = true;
+    studio.seek(playing, ms(500)).unwrap();
+    studio.pass();
+    assert_eq!(studio.phase(), Phase::Failed);
+    studio.no_output = false;
+    studio.seek(playing, ms(2_500)).unwrap();
+    studio.pass_until(phase(Phase::Ended));
+    assert_eq!(beginnings(studio.sound()), [(1, 0), (1, SECOND * 5 / 2)]);
+}
+
+#[test]
 fn an_item_without_sound_is_over_at_once() {
     let mut studio = Studio::new();
     let first = studio.load(TestMedia::new(1, 0).item(), true);
@@ -628,7 +646,8 @@ fn a_start_past_an_estimated_length_is_where_it_says() {
 /// At another rate the last frames of an item are mixed with the first ones of what follows. The lengths of these let the
 /// output take the sound up to ten frames before the end of the first one, when it has taken `TAKEN`.
 fn two_of_another_rate() -> [Item; 2] {
-    [TestMedia::new(1, 44_155), TestMedia::new(15, 44_100)].map(|media| TestMedia { rate: 44_100, ..media }.item())
+    [TestMedia::new(1, 44_155), TestMedia::new(MEDIA_NUMBERS, 44_100)]
+        .map(|media| TestMedia { rate: 44_100, ..media }.item())
 }
 
 const TAKEN: u64 = 8_000;
@@ -668,4 +687,84 @@ fn what_is_opened_in_the_last_moment_sounds_as_if_it_had_been_there() {
     let later = studio.heard.len() + studio.held();
     studio.pass_until(phase(Phase::Ended));
     assert_eq!(studio.heard[later..], plain.heard[later..studio.heard.len()]);
+}
+
+#[test]
+fn a_seek_to_where_missing_frames_end_loses_nothing_after_them() {
+    for steps in 0..12 {
+        let mut studio = Studio::new();
+        studio.stalled = true;
+        let playing = studio.load(TestMedia { hole: Some((1_000, 1_000)), ..TestMedia::new(1, SECOND) }.item(), true);
+        studio.pass();
+        // For a moment the recorder holds the frames after the hole, and has to write the silence before them first.
+        studio.record_steps(steps);
+        studio.seek(playing, ms(250)).unwrap();
+        studio.stalled = false;
+        studio.pass_until(phase(Phase::Ended));
+        assert_eq!(studio.sound(), frames(1, 2_000..SECOND), "after {steps} steps");
+    }
+}
+
+#[test]
+fn the_end_stays_the_end_when_the_output_is_lost() {
+    let mut studio = Studio::new();
+    let playing = studio.load(TestMedia::new(1, SECOND).item(), true);
+    studio.pass_until(phase(Phase::Ended));
+    studio.unplug();
+    studio.pass_time(ms(100));
+    let snapshot = studio.snapshot();
+    assert_eq!((snapshot.phase, snapshot.position, snapshot.buffered), (Phase::Ended, ms(1_000), ms(1_000)));
+    studio.seek(playing, ms(900)).unwrap();
+    studio.pass_until(phase(Phase::Ended));
+    assert_eq!(beginnings(studio.sound()), [(1, 0), (1, SECOND * 9 / 10)]);
+}
+
+#[test]
+fn what_follows_and_breaks_off_leaves_its_place_to_another() {
+    let mut studio = Studio::new();
+    let first = studio.load(TestMedia::new(1, 3 * SECOND).item(), true);
+    let broken = TestMedia { broken_at: Some(SECOND / 2), ..TestMedia::new(2, 9 * SECOND) };
+    studio.set_next(first, broken.item()).unwrap();
+    studio.pass_time(ms(1_000));
+    assert_eq!(studio.story(), ["opened 1", "opened 2", "failed 2", "started 1"]);
+    studio.set_next(first, TestMedia::new(3, SECOND).item()).unwrap();
+    studio.pass_until(phase(Phase::Ended));
+    assert_eq!(studio.sound(), [frames(1, 0..3 * SECOND), frames(3, 0..SECOND)].concat());
+}
+
+#[test]
+fn what_has_begun_to_follow_is_heard_up_to_where_it_breaks_off() {
+    let mut studio = Studio::with_latency(ms(500));
+    let first = studio.load(TestMedia::new(1, SECOND).item(), true);
+    // Slow enough for the output to be past the end of the first item when the second one breaks off.
+    studio.recorder_pace = Some(90);
+    let broken = TestMedia { broken_at: Some(SECOND / 2), ..TestMedia::new(2, 9 * SECOND) };
+    studio.set_next(first, broken.item()).unwrap();
+    studio.pass_until(phase(Phase::Failed));
+    let sound: Vec<_> = studio.sound().iter().copied().filter(|heard| *heard != Heard::Silence).collect();
+    assert_eq!(sound, [frames(1, 0..SECOND), frames(2, 0..SECOND / 2)].concat());
+}
+
+#[test]
+fn nothing_of_the_hosts_is_let_go_of_within_the_session() {
+    // The studio sees to that in every test. This is what the others do not come by.
+    let mut studio = Studio::new();
+    let broken = TestMedia { broken_at: Some(SECOND / 2), ..TestMedia::new(1, SECOND) };
+    let first = studio.load(broken.item(), true);
+    studio.pass_time(ms(100));
+    // The failure is known, and nobody will be told.
+    studio.seek(first, ms(0)).unwrap();
+    studio.load(TestMedia::new(2, SECOND).item(), true);
+    assert_eq!(studio.set_next(first, TestMedia::new(3, SECOND).item()), Err(NotCurrent));
+
+    // The recorder comes to the failure when the seek has already made it meaningless.
+    for steps in 0..12 {
+        let mut studio = Studio::new();
+        studio.stalled = true;
+        let playing = studio.load(broken.item(), true);
+        studio.pass();
+        studio.record_steps(steps);
+        studio.seek(playing, ms(0)).unwrap();
+        studio.finish_record_steps(1);
+    }
 }

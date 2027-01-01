@@ -94,13 +94,18 @@ fn play(output: impl AudioOutput + 'static, files: &[&str], start: Duration) -> 
         match event {
             Event::Started { playing } if playing == current.playing => say(&format!("▶ {}", files[current.file])),
             Event::Ended { playing } if playing == current.playing => {
-                if let Some(next) = following.take() {
-                    current = next;
-                    continue;
-                }
-                if upcoming == files.len() {
-                    break;
-                }
+                // With nothing after it, what is said to follow it now is current at once. That happens when it ends without
+                // having begun, because it has no sound or less than a frame.
+                let next = match (following.take(), item(upcoming)) {
+                    (Some(next), _) => next,
+                    (None, Some(next)) => {
+                        upcoming += 1;
+                        Given { playing: engine.set_next(playing, next)?, file: upcoming - 1 }
+                    }
+                    (None, None) => break,
+                };
+                current = next;
+                continue;
             }
             // No other file will do better.
             Event::Failed { error: PlaybackError::Output(error), .. } => return Err(error.to_string().into()),
@@ -123,7 +128,7 @@ fn play(output: impl AudioOutput + 'static, files: &[&str], start: Duration) -> 
             }
             _ => continue,
         }
-        // Nothing was said to follow the current one, so it still is current, however long it has been over.
+        // Nothing was said to follow the current one yet, so it still is current, however long it has been over.
         if let Some(next) = item(upcoming) {
             following = Some(Given { playing: engine.set_next(current.playing, next)?, file: upcoming });
             upcoming += 1;

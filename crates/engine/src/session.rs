@@ -134,7 +134,7 @@ pub enum Event {
         playing: PlayingId,
     },
     /// A playing cannot go on: the current one, after everything there was of it has been heard, or the one that was to
-    /// come next, which then does not come.
+    /// come next, which then does not come. That is told as soon as it is known, so that something else can come instead.
     Failed {
         /// The playing that failed.
         playing: PlayingId,
@@ -246,6 +246,8 @@ struct Track {
     length: Option<Duration>,
     /// Whether that is its length, and not an estimate that it may outlast.
     length_is_exact: bool,
+    /// Whether it was counted. Then it stays, whatever the media states when it is opened again.
+    length_is_counted: bool,
     /// The position its sound on the tape begins with.
     entry: Duration,
     /// Whether that was chosen after the item was given, so that the item's own start does not count any more.
@@ -268,6 +270,7 @@ impl Track {
             info: None,
             length: None,
             length_is_exact: false,
+            length_is_counted: false,
             sought: false,
             from: None,
             end: None,
@@ -289,6 +292,7 @@ impl Track {
         track.info = self.info.clone();
         track.length = self.length;
         track.length_is_exact = self.length_is_exact;
+        track.length_is_counted = self.length_is_counted;
         track.started = self.started;
         track
     }
@@ -300,8 +304,7 @@ impl Track {
         let position = self.entry + frames_to_duration(frame.min(until).saturating_sub(from), rate);
         // Once it is counted, the length also holds for an entry that turned out to lie past it. Until then it is only what
         // the media states, and what can be heard is there whatever that is.
-        let is_counted = self.end.as_ref().is_some_and(|end| end.failure.is_none());
-        if is_counted { self.within(position) } else { position }
+        if self.length_is_counted { self.within(position) } else { position }
     }
 
     /// `position`, or the end of the media if that is known to come before it.
@@ -408,11 +411,14 @@ impl Session {
 
     pub fn set_next(&mut self, after: PlayingId, id: PlayingId, item: Item, now: Instant) -> Result<(), NotCurrent> {
         self.tick(now);
-        self.current(after)?;
+        let is_current = self.current(after).is_ok();
+        if !is_current || self.revoke_next().is_err() {
+            self.retire(item);
+            return Err(NotCurrent);
+        }
         if self.phase == Phase::Ended {
             self.replace_current(Track::new(id, item));
         } else {
-            self.revoke_next()?;
             self.next = Some(Track::new(id, item));
         }
         self.tick(now);
@@ -503,13 +509,10 @@ impl Session {
         match outcome {
             Ok(mut voice) => {
                 let info = Arc::new(voice.info().clone());
-                track.length = match info.length {
-                    Length::Exact(frames) | Length::Estimated(frames) => {
-                        Some(frames_to_duration(frames, info.sample_rate))
-                    }
-                    Length::Unknown => None,
-                };
-                track.length_is_exact = matches!(info.length, Length::Exact(_));
+                if !track.length_is_counted {
+                    track.length = info.length.frames().map(|frames| frames_to_duration(frames, info.sample_rate));
+                    track.length_is_exact = matches!(info.length, Length::Exact(_));
+                }
                 if track.sought {
                     voice.start_at(track.within(track.entry));
                 }
@@ -538,17 +541,32 @@ impl Session {
         self.tick(now);
         let Written { id, edition, seam, until, end, failure } = written;
         if self.deck.as_ref().is_none_or(|deck| deck.cut.edition != edition) {
+            self.retire(failure);
+            return Cue::WasCut;
+        }
+        let failure = failure.map(Arc::new);
+        // What was to come next and breaks off already does not come, so that there is time for something else. Unless the
+        // output has begun to take it: then it is heard as far as it goes.
+        if let Some(error) = &failure
+            && self.next.as_ref().is_some_and(|next| next.id == id)
+            && self.revoke_next().is_ok()
+        {
+            self.events.push(Event::Failed { playing: id, error: PlaybackError::Media(error.clone()) });
+            self.tick(now);
             return Cue::WasCut;
         }
         let failed = failure.is_some();
         let is_current = self.current.as_ref().is_some_and(|current| current.id == id);
         let track = if is_current { &mut self.current } else { &mut self.next };
-        let Some(track) = track.as_mut().filter(|track| track.id == id) else { return Cue::WasCut };
+        let Some(track) = track.as_mut().filter(|track| track.id == id) else {
+            self.retire(failure);
+            return Cue::WasCut;
+        };
         if !failed {
             track.length = Some(end);
-            track.length_is_exact = true;
+            (track.length_is_exact, track.length_is_counted) = (true, true);
         }
-        track.end = Some(End { seam, until, failure: failure.map(Arc::new) });
+        track.end = Some(End { seam, until, failure });
 
         let mut cue = Cue::Silence;
         if let Some(next) = self.next.as_mut().filter(|_| is_current && !failed) {
@@ -597,12 +615,13 @@ impl Session {
         self.tick(now);
         let Some(deck) = self.deck.take() else { return };
         self.last_edition = deck.cut.edition;
-        let position = self.current.as_ref().map(|current| current.position(deck.head.heard(), deck.spec.sample_rate));
-        if let (Some(current), Some(position), Phase::Buffering | Phase::Ready) =
-            (&mut self.current, position, self.phase)
-        {
+        if let Some(current) = &mut self.current {
+            let position = current.position(deck.head.heard(), deck.spec.sample_rate);
+            // With nothing heard yet, the item's own start still counts.
+            current.sought |= position != current.entry;
             current.entry = position;
-            current.sought = true;
+        }
+        if matches!(self.phase, Phase::Buffering | Phase::Ready) {
             self.start_over();
         }
         self.tick(now);
@@ -653,8 +672,8 @@ impl Session {
         mem::take(&mut self.events)
     }
 
-    /// What nobody needs any more, to be dropped once the session is not locked: letting go of an item calls its bytes,
-    /// which are the host's, and the host may be waiting for the session at that moment.
+    /// What nobody needs any more, to be dropped once the session is not locked. Items, their bytes and the errors of both
+    /// are the host's: letting go of them runs its code, which may be waiting for the session at that moment.
     pub fn take_retired(&mut self) -> Vec<Box<dyn Any + Send>> {
         mem::take(&mut self.retired)
     }
@@ -808,7 +827,8 @@ impl Session {
         self.enough = self.config.start_buffer;
         if let Some(current) = &mut self.current {
             current.from = self.deck.as_ref().map(|deck| deck.cut.frame);
-            current.end = None;
+            let end = current.end.take();
+            self.retire(end.and_then(|end| end.failure));
         }
         if let Some(next) = self.next.take_if(|next| matches!(next.stage, Stage::Recording)) {
             self.next = Some(next.closed_at(next.entry));
@@ -865,7 +885,10 @@ impl Session {
     fn fail_current(&mut self, error: PlaybackError) {
         let position = self.position();
         // Its bytes are of no more use. Another try opens them anew.
-        let Some(again) = self.current.as_ref().map(|current| current.closed_at(position)) else { return };
+        let Some(again) = self.current.as_ref().map(|current| current.closed_at(position)) else {
+            self.retire(error);
+            return;
+        };
         let playing = again.id;
         let gone = self.current.replace(again);
         self.retire(gone);

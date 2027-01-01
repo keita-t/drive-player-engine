@@ -1,5 +1,7 @@
 //! What holds whatever the listener does: long random sequences of commands and mishaps.
 
+use std::mem;
+
 use super::*;
 
 /// A generator of numbers that look random and are the same in every run (splitmix64).
@@ -16,10 +18,60 @@ impl Dice {
 }
 
 /// What the test knows about a playing.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Known {
     id: PlayingId,
     media: TestMedia,
+    /// The frame it begins with.
+    start: u64,
+}
+
+impl Known {
+    /// `frame`, or the next one there is.
+    fn from(&self, frame: u64) -> u64 {
+        match self.media.hole {
+            Some((from, count)) if (from..from + count).contains(&frame) => from + count,
+            _ => frame,
+        }
+    }
+
+    /// The first frame that cannot be heard any more.
+    fn end(&self) -> u64 {
+        if self.media.unopenable { 0 } else { self.media.frames.min(self.media.broken_at.unwrap_or(u64::MAX)) }
+    }
+}
+
+/// **Someone who listens.** Whatever there is of an item is heard, in its order and to its end, before the next one begins,
+/// unless a command says otherwise.
+#[derive(Default)]
+struct Listener {
+    /// What has to come next: this frame of this playing, or something new.
+    next: Option<(Known, u64)>,
+    /// How much was listened to.
+    listened: usize,
+}
+
+impl Listener {
+    fn listen(&mut self, heard: &[Heard], known: &[Known], about: &str) {
+        for heard in &heard[mem::replace(&mut self.listened, heard.len())..] {
+            let Heard::Frame(media, frame) = *heard else { continue };
+            let playing = match self.next {
+                Some((playing, next)) if playing.media.number == media && next == frame => playing,
+                next => {
+                    if let Some((before, next)) = next {
+                        assert!(
+                            next >= before.end(),
+                            "{about}: frame {next} of {before:?} is missing before {heard:?}"
+                        );
+                    }
+                    let begun = known.iter().rev().find(|known| known.media.number == media).unwrap();
+                    assert_eq!(frame, begun.from(begun.start), "{about}: {begun:?} does not begin with its start");
+                    *begun
+                }
+            };
+            self.next = Some((playing, playing.from(frame + 1)));
+        }
+    }
 }
 
 /// Whatever happens, the position is what is heard. In four parts, which run side by side.
@@ -47,7 +99,7 @@ fn run(seed: u64) {
     let mut revoked: Vec<PlayingId> = Vec::new();
     let mut number = 0;
     let mut item = |dice: &mut Dice| {
-        number = number % 15 + 1;
+        number = number % MEDIA_NUMBERS + 1;
         let frames = [0, 1, 50, 800, 5_000, 10_000, 33_000, 83_000][dice.roll(8) as usize];
         let mut media = TestMedia::new(number, frames);
         if dice.roll(10) == 0 {
@@ -61,13 +113,21 @@ fn run(seed: u64) {
         if dice.roll(6) == 0 {
             media.stuck_at = Some(dice.roll(frames + 1));
         }
-        media
+        if dice.roll(6) == 0 {
+            let from = dice.roll(frames + 1);
+            media.hole = Some((from, dice.roll(frames - from + 1)));
+        }
+        // What a length that is not the real one makes of a start is another matter.
+        let start = if media.stated.is_none() && dice.roll(6) == 0 { dice.roll(frames + 100) } else { 0 };
+        let item = media.item().starting_at(Duration::from_secs(start) / RATE);
+        (item, media, if start < frames { start } else { 0 })
     };
 
-    let media = item(&mut dice);
-    let id = studio.load(media.item(), true);
-    known.push(Known { id, media });
+    let (first, media, start) = item(&mut dice);
+    let id = studio.load(first, true);
+    known.push(Known { id, media, start });
     let mut next: Option<PlayingId> = None;
+    let mut listener = Listener::default();
 
     for _ in 0..40 {
         let playing = studio.snapshot().playing;
@@ -76,16 +136,17 @@ fn run(seed: u64) {
         }
         match dice.roll(12) {
             0 => {
-                let media = item(&mut dice);
-                let id = studio.load(media.item(), dice.roll(4) > 0);
-                known.push(Known { id, media });
+                let (item, media, start) = item(&mut dice);
+                let id = studio.load(item, dice.roll(4) > 0);
+                known.push(Known { id, media, start });
                 revoked.extend(next.take());
+                listener.next = None;
             }
             1..=4 => {
                 if let Some(playing) = playing {
-                    let media = item(&mut dice);
-                    if let Ok(id) = studio.set_next(playing, media.item()) {
-                        known.push(Known { id, media });
+                    let (item, media, start) = item(&mut dice);
+                    if let Ok(id) = studio.set_next(playing, item) {
+                        known.push(Known { id, media, start });
                         revoked.extend(next.replace(id));
                     }
                 }
@@ -105,20 +166,32 @@ fn run(seed: u64) {
                     let snapshot = studio.snapshot();
                     let expected = snapshot.duration.map_or(to, |length| to.min(length));
                     assert!(snapshot.playing != Some(playing) || snapshot.position == expected, "seed {seed}");
+                    let current = *known.iter().find(|known| known.id == playing).unwrap();
+                    let mut frame = duration_to_frames(expected, RATE);
+                    if let (None, Some(Length::Exact(stated))) = (snapshot.info, current.media.stated) {
+                        // Only the opening tells what is past the end.
+                        frame = frame.min(stated);
+                    }
+                    listener.next = Some((current, current.from(frame)));
                 }
             }
             8 => studio.pause(),
             9 | 10 => studio.play(),
             _ => match dice.roll(4) {
                 0 => {
+                    let before = studio.snapshot().position;
                     studio.unplug();
+                    assert_eq!(studio.snapshot().position, before, "seed {seed}: the output is lost");
                     if dice.roll(2) == 0 && studio.desk.session.borrow().needs_output() {
                         studio.open_output();
                     }
                 }
                 1 => studio.stalled = !studio.stalled,
                 2 => studio.opening_stalled = !studio.opening_stalled,
-                _ => studio.stop(),
+                _ => {
+                    studio.stop();
+                    listener.next = None;
+                }
             },
         }
         // What the recorder was doing when the command came ends only now.
@@ -128,6 +201,7 @@ fn run(seed: u64) {
         for _ in 0..dice.roll(120) {
             studio.pass();
             check_position(&mut studio, &known, &revoked, seed);
+            listener.listen(&studio.heard, &known, &format!("seed {seed} at {:?}", studio.time()));
         }
     }
 
@@ -137,6 +211,10 @@ fn run(seed: u64) {
     studio.unstuck = true;
     studio.play();
     studio.pass_until(|studio| matches!(studio.phase(), Phase::Idle | Phase::Ended | Phase::Failed));
+    listener.listen(&studio.heard, &known, &format!("seed {seed} at the end"));
+    if let Some((playing, next)) = listener.next {
+        assert!(next >= playing.end(), "seed {seed}: frame {next} of {playing:?} was never heard");
+    }
 }
 
 /// The frame that is heard is one of the current playing, at the position it is said to be at.
@@ -148,12 +226,16 @@ fn check_position(studio: &mut Studio, known: &[Known], revoked: &[PlayingId], s
         snapshot.playing.unwrap_or_else(|| panic!("seed {seed} at {time:?}: heard media {media} and nothing plays"));
     assert!(!revoked.contains(&playing), "seed {seed} at {time:?}: playing {playing:?} was taken back");
     let current = known.iter().find(|known| known.id == playing).unwrap();
-    if snapshot.position.is_zero() {
+    let position = duration_to_frames(snapshot.position, RATE);
+    if current.media.number != media {
         // The last frame of an item is heard, and the one that follows is the current one already.
-        let is_last = |before: &Known| before.media.number == media && before.media.frames == frame + 1;
-        assert!(known.iter().any(is_last), "seed {seed} at {time:?}: {playing:?} has not begun");
+        let is_last = |before: &Known| before.media.number == media && before.from(frame + 1) >= before.end();
+        assert!(known.iter().any(is_last), "seed {seed} at {time:?}: media {media} is heard, and not {playing:?}");
+        // Before it is open nobody knows whether it reaches as far as the start it was given.
+        if snapshot.info.is_some() {
+            assert_eq!(position, current.start, "seed {seed} at {time:?}: {playing:?} has not begun");
+        }
         return;
     }
-    assert_eq!(current.media.number, media, "seed {seed} at {time:?}: the wrong item is heard");
-    assert_eq!(duration_to_frames(snapshot.position, RATE), frame + 1, "seed {seed} at {time:?}");
+    assert_eq!(position, frame + 1, "seed {seed} at {time:?}");
 }
