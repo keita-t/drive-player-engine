@@ -121,14 +121,16 @@ impl Player {
         self.wait_for(|event| matches!(event, Event::StateChanged { phase, .. } if *phase == wanted));
     }
 
-    /// Plays one file after the other and returns everything that was heard.
-    fn play_through(&self, files: &[LocalFile]) -> Vec<f32> {
-        let mut playing = self.engine.load(Item::new(files[0].clone()), true);
-        for file in &files[1..] {
-            let next = self.engine.set_next(playing, Item::new(file.clone())).unwrap();
-            self.wait_for(|event| matches!(event, Event::Started { playing } if *playing == next));
-            playing = next;
-        }
+    /// Plays two files, one after the other, and returns everything that was heard.
+    ///
+    /// Nothing is heard before both are open. An output that takes sound as fast as it comes would be through with the
+    /// first one before the second can follow it.
+    fn play_both(&self, files: [LocalFile; 2]) -> Vec<f32> {
+        let [first, second] = files.map(Item::new);
+        let playing = self.engine.load(first, false);
+        let next = self.engine.set_next(playing, second).unwrap();
+        self.wait_for(|event| matches!(event, Event::Opened { playing, .. } if *playing == next));
+        self.engine.play();
         self.wait_for_phase(Phase::Ended);
         self.heard.lock().unwrap().clone()
     }
@@ -146,7 +148,7 @@ fn halves() -> Vec<(Fixture, Fixture)> {
 #[test]
 fn two_halves_make_the_whole_again_in_every_format() {
     for (first, second) in halves() {
-        let heard = Player::new(first.rate, false).play_through(&[first.origin(), second.origin()]);
+        let heard = Player::new(first.rate, false).play_both([first.origin(), second.origin()]);
         let decoded = [&first, &second].map(|half| read_from(&mut *half.open(), 0).unwrap()).concat();
         assert!(heard == decoded, "{} and its other half: something was added, lost or changed", first.file);
 
@@ -166,7 +168,7 @@ fn two_halves_make_the_whole_again_in_every_format() {
 #[test]
 fn two_halves_make_the_whole_again_at_another_rate() {
     for (first, second) in halves().into_iter().filter(|(first, _)| first.accuracy == Accuracy::Exact) {
-        let heard = Player::new(48_000, false).play_through(&[first.origin(), second.origin()]);
+        let heard = Player::new(48_000, false).play_both([first.origin(), second.origin()]);
         let frames = ((first.frames + second.frames) * 48_000).div_ceil(u64::from(first.rate));
         assert_eq!(heard.len() as u64 / 2, frames, "{}", first.file);
         // The ends of the signal are not the ends of a wave, and ring. In between there is nothing to hear of the seam.
@@ -182,7 +184,7 @@ fn a_change_of_rate_leaves_no_gap_either() {
     let halves = halves();
     let of = |name: &str| halves.iter().find(|(first, _)| first.file.starts_with(name)).cloned().unwrap();
     let (flac, opus) = (of("flac").0, of("opus").1);
-    let heard = Player::new(48_000, false).play_through(&[flac.origin(), opus.origin()]);
+    let heard = Player::new(48_000, false).play_both([flac.origin(), opus.origin()]);
     let converted = (flac.frames * 48_000).div_ceil(44_100);
     assert_eq!(heard.len() as u64 / 2, converted + opus.frames);
 }
@@ -350,11 +352,17 @@ fn letting_go_of_an_item_may_call_the_engine_back() {
         let _ = sender.send(event);
     }));
     *Mutex::lock(&slot).unwrap() = Some(engine.clone());
-    for _ in 0..20 {
+    const ITEMS: u32 = 20;
+    for _ in 0..ITEMS {
         engine.load(Item::new(AskingOrigin(Arc::clone(&slot), Arc::clone(&asked))), true);
     }
     engine.stop();
     while !matches!(events.recv_timeout(LONG).expect("it is stuck"), Event::StateChanged { phase: Phase::Idle, .. }) {}
+    // Each of them asks at least once, when it is let go of, on whichever thread was busy with it.
+    let deadline = Instant::now() + LONG;
+    while *Mutex::lock(&asked).unwrap() < ITEMS {
+        assert!(Instant::now() < deadline, "not every item was let go of");
+        thread::sleep(Duration::from_millis(1));
+    }
     *Mutex::lock(&slot).unwrap() = None;
-    assert!(*asked.lock().unwrap() > 0);
 }
