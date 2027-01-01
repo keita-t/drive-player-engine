@@ -52,6 +52,9 @@ FORMATS = [
     ("ogg-flac", "oga", 44_100, "exact", ["-c:a", "flac", "-sample_fmt", "s16", "-page_duration", "100000"]),
 ]
 
+# Formats in which complete files can be put behind each other. The streams in such a file have different numbers.
+CHAINED = ["vorbis", "opus", "ogg-flac"]
+
 # The other PCM encodings, which need no second half: they share everything but the samples with the first.
 PCM = [("u8", "u8"), ("s24", "pcm_s24le"), ("s32", "pcm_s32le"), ("f32", "pcm_f32le")]
 
@@ -64,6 +67,15 @@ def main():
             file = f"{name}-{half}.{extension}"
             encode(file, rate, first, last, *arguments)
             lines.append(f"{file}  {rate}  {first}  {last - first}  {accuracy}")
+    for name, extension, rate, accuracy, arguments in FORMATS:
+        if name in CHAINED:
+            start, cut, end = CUTS[rate]
+            file, second = f"{name}-chained.{extension}", f"{name}-second.{extension}"
+            encode(second, rate, cut, end, *arguments, "-serial_offset", "1")
+            first = (HERE / f"{name}-a.{extension}").read_bytes()
+            (HERE / file).write_bytes(first + (HERE / second).read_bytes())
+            (HERE / second).unlink()
+            lines.append(f"{file}  {rate}  {start}  {end - start}  {accuracy}")
     for name, codec in PCM:
         file = f"wav-{name}.wav"
         encode(file, 44_100, 0, 5_003, "-c:a", codec if codec.startswith("pcm_") else f"pcm_{codec}")

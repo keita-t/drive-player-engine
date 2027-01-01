@@ -134,11 +134,12 @@ pub trait AudioReader: Send {
     /// What the media is.
     fn info(&self) -> &MediaInfo;
 
-    /// Makes the next block begin exactly at `frame`, or the media end there if that is its length or more.
+    /// Makes the next block begin exactly at `frame`, and returns that. If the media ends before it there is no next block,
+    /// and what is returned is the number of its frames: that may be the first time anyone learns it.
     ///
     /// The frames are to be the same as if everything before had been decoded: whatever a decoder needs to settle
     /// happens here and is not heard.
-    fn seek(&mut self, frame: u64) -> Result<(), MediaError>;
+    fn seek(&mut self, frame: u64) -> Result<u64, MediaError>;
 
     /// Replaces `block` by the next frames, one or more of them, and says so with `true`; `false` at the end.
     ///

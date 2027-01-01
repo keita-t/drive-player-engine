@@ -466,7 +466,8 @@ fn frames_the_media_lacks_are_silence_in_their_place() {
 #[test]
 fn a_length_that_was_only_estimated_limits_nothing() {
     let mut studio = Studio::new();
-    let playing = studio.load(TestMedia { estimate: Some(SECOND), ..TestMedia::new(1, 12 * SECOND) }.item(), true);
+    let playing = studio
+        .load(TestMedia { stated: Some(Length::Estimated(SECOND)), ..TestMedia::new(1, 12 * SECOND) }.item(), true);
     studio.pass_until(|studio| studio.snapshot().position >= ms(2_000));
     assert_eq!(studio.snapshot().duration, Some(studio.snapshot().position));
     studio.seek(playing, ms(11_000)).unwrap();
@@ -474,6 +475,18 @@ fn a_length_that_was_only_estimated_limits_nothing() {
     studio.pass_until(phase(Phase::Ended));
     assert_eq!(beginnings(studio.sound()), [(1, 0), (1, 11 * SECOND)]);
     assert_eq!(studio.snapshot().duration, Some(ms(12_000)), "played through, the length is known");
+}
+
+#[test]
+fn a_length_that_is_stated_wrongly_does_not_hold_the_position() {
+    let mut studio = Studio::new();
+    studio.load(TestMedia { stated: Some(Length::Exact(SECOND)), ..TestMedia::new(1, 12 * SECOND) }.item(), true);
+    // So long that the end is not written yet by then.
+    studio.pass_time(ms(3_000));
+    assert!(studio.snapshot().position >= ms(2_000));
+    studio.pass_until(phase(Phase::Ended));
+    let snapshot = studio.snapshot();
+    assert_eq!((snapshot.position, snapshot.duration), (ms(12_000), Some(ms(12_000))));
 }
 
 #[test]
@@ -508,4 +521,151 @@ fn another_rate_is_timed_by_its_own_frames() {
     // Three seconds of sound, give or take the sound that ends within the last frame.
     let length = studio.heard.iter().rposition(|heard| *heard != Heard::Silence).unwrap() + 1 - started;
     assert!(length.abs_diff(3 * SECOND as usize) <= 40, "{length} frames");
+}
+
+#[test]
+fn a_seek_does_not_wait_for_what_follows() {
+    let mut studio = Studio::new();
+    let first = studio.load(TestMedia::new(1, 4 * SECOND).item(), true);
+    studio.set_next(first, TestMedia { stuck_at: Some(SECOND), ..TestMedia::new(2, 9 * SECOND) }.item()).unwrap();
+    studio.pass_time(ms(1_000));
+    studio.seek(first, ms(3_000)).unwrap();
+    studio.pass_time(ms(500));
+    assert_eq!(studio.phase(), Phase::Ready);
+    studio.pass_until(phase(Phase::Buffering));
+    assert_eq!(beginnings(studio.sound()), [(1, 0), (1, 3 * SECOND), (2, 0)]);
+}
+
+#[test]
+fn another_output_does_not_wait_for_what_follows() {
+    let mut studio = Studio::new();
+    let first = studio.load(TestMedia::new(1, 4 * SECOND).item(), true);
+    studio.set_next(first, TestMedia { stuck_at: Some(SECOND), ..TestMedia::new(2, 9 * SECOND) }.item()).unwrap();
+    studio.pass_time(ms(1_000));
+    studio.unplug();
+    studio.pass_until(phase(Phase::Buffering));
+    studio.pass_until(phase(Phase::Ready));
+    studio.pass_until(phase(Phase::Buffering));
+    assert_eq!(beginnings(studio.sound()), [(1, 0), (2, 0)]);
+}
+
+#[test]
+fn another_try_is_not_mistaken_for_the_one_that_was_given_up() {
+    let mut studio = Studio::new();
+    studio.opening_stalled = true;
+    studio.no_output = true;
+    let playing = studio.load(TestMedia::new(1, SECOND).item(), true);
+    studio.pass();
+    assert_eq!(studio.phase(), Phase::Failed);
+    studio.no_output = false;
+    studio.seek(playing, ms(0)).unwrap();
+    studio.pass();
+    // The first opening ends only now, since it was cancelled.
+    studio.finish_first_opening();
+    assert_eq!(studio.phase(), Phase::Buffering);
+    studio.opening_stalled = false;
+    studio.pass_until(phase(Phase::Ended));
+    assert_eq!(studio.sound(), frames(1, 0..SECOND));
+}
+
+#[test]
+fn what_was_written_for_a_lost_output_says_nothing_about_the_next_one() {
+    for steps in 0..30 {
+        let mut studio = Studio::new();
+        studio.stalled = true;
+        studio.load(TestMedia::new(1, SECOND).item(), true);
+        studio.pass();
+        studio.record_steps(steps);
+        studio.unplug();
+        studio.pass();
+        // It was in the middle of this when the output changed.
+        studio.finish_record_steps(1);
+        let snapshot = studio.snapshot();
+        assert_eq!((snapshot.phase, snapshot.buffered), (Phase::Buffering, ms(0)), "after {steps} steps");
+        studio.stalled = false;
+        studio.pass_until(phase(Phase::Ended));
+        assert_eq!(studio.sound(), frames(1, 0..SECOND), "after {steps} steps");
+    }
+}
+
+#[test]
+fn a_seek_past_the_end_before_the_length_is_known_ends_there() {
+    let mut studio = Studio::new();
+    studio.opening_stalled = true;
+    let playing = studio.load(TestMedia::new(1, SECOND).item(), true);
+    studio.seek(playing, ms(5_000)).unwrap();
+    studio.opening_stalled = false;
+    studio.pass_until(phase(Phase::Ended));
+    let snapshot = studio.snapshot();
+    assert_eq!((snapshot.position, snapshot.duration), (ms(1_000), Some(ms(1_000))));
+}
+
+#[test]
+fn a_seek_past_the_end_of_an_estimated_length_ends_where_the_media_does() {
+    let mut studio = Studio::new();
+    let playing = studio.load(
+        TestMedia { stated: Some(Length::Estimated(30 * SECOND)), ..TestMedia::new(1, 12 * SECOND) }.item(),
+        true,
+    );
+    studio.pass_time(ms(500));
+    studio.seek(playing, ms(20_000)).unwrap();
+    studio.pass_until(phase(Phase::Ended));
+    let snapshot = studio.snapshot();
+    assert_eq!((snapshot.position, snapshot.duration), (ms(12_000), Some(ms(12_000))));
+}
+
+#[test]
+fn a_start_past_an_estimated_length_is_where_it_says() {
+    let mut studio = Studio::new();
+    let longer = TestMedia { stated: Some(Length::Estimated(SECOND)), ..TestMedia::new(1, 12 * SECOND) };
+    let first = studio.load(longer.item().starting_at(ms(2_000)), true);
+    let shorter = TestMedia { stated: Some(Length::Estimated(9 * SECOND)), ..TestMedia::new(2, SECOND) };
+    studio.set_next(first, shorter.item().starting_at(ms(2_000))).unwrap();
+    studio.pass_until(phase(Phase::Ended));
+    assert_eq!(studio.sound(), [frames(1, 2 * SECOND..12 * SECOND), frames(2, 0..SECOND)].concat());
+}
+
+/// At another rate the last frames of an item are mixed with the first ones of what follows. The lengths of these let the
+/// output take the sound up to ten frames before the end of the first one, when it has taken `TAKEN`.
+fn two_of_another_rate() -> [Item; 2] {
+    [TestMedia::new(1, 44_155), TestMedia::new(15, 44_100)].map(|media| TestMedia { rate: 44_100, ..media }.item())
+}
+
+const TAKEN: u64 = 8_000;
+
+#[test]
+fn what_is_taken_back_leaves_no_trace_in_the_sound_before_it() {
+    let mut plain = Studio::with_latency(ms(50));
+    let [item, _] = two_of_another_rate();
+    plain.load(item, true);
+    plain.pass_until(phase(Phase::Ended));
+
+    let mut studio = Studio::with_latency(ms(50));
+    let [item, what_follows] = two_of_another_rate();
+    let playing = studio.load(item, true);
+    studio.set_next(playing, what_follows).unwrap();
+    studio.pass_until(|studio| studio.taken() == TAKEN);
+    studio.clear_next(playing).unwrap();
+    let later = studio.heard.len() + studio.held();
+    studio.pass_until(phase(Phase::Ended));
+    assert!(plain.heard[later..].iter().any(|heard| *heard != Heard::Silence));
+    assert_eq!(studio.heard[later..], plain.heard[later..studio.heard.len()]);
+}
+
+#[test]
+fn what_is_opened_in_the_last_moment_sounds_as_if_it_had_been_there() {
+    let mut plain = Studio::with_latency(ms(50));
+    let [item, what_follows] = two_of_another_rate();
+    let playing = plain.load(item, true);
+    plain.set_next(playing, what_follows).unwrap();
+    plain.pass_until(phase(Phase::Ended));
+
+    let mut studio = Studio::with_latency(ms(50));
+    let [item, what_follows] = two_of_another_rate();
+    let playing = studio.load(item, true);
+    studio.pass_until(|studio| studio.taken() == TAKEN);
+    studio.set_next(playing, what_follows).unwrap();
+    let later = studio.heard.len() + studio.held();
+    studio.pass_until(phase(Phase::Ended));
+    assert_eq!(studio.heard[later..], plain.heard[later..studio.heard.len()]);
 }

@@ -152,6 +152,22 @@ Related: [正本文書](architecture/README.md)
 Trace: `issue-or-change-id`
 -->
 
+### 現在の曲のバイトを待っている間の seek は、その待ちが終わるまで効かない
+
+録音係は、現在の曲の `ByteSource::read_at` の中で待つ。その間に現在の曲を seek すると、位置はすぐに変わるが、音は今の読み取りが返るまで
+出ない。`cancel` は以後の読み取りもすべて失敗させる約束なので、待ちを終わらせるには曲を開き直す必要がある。seek のたびに開き直すと、
+接続し直す時間と通信が毎回かかる。
+
+今は `ByteSource` の実装が、待つ時間に上限を設ける前提にしている。
+
+確認事項:
+
+- [ ] DrivePlayer の実際の通信で、読み取り待ちの最中の seek にどれだけ待つか
+- [ ] 待ちが問題になる場合に、`cancel` とは別の「今の読み取りだけを終わらせる」操作を `ByteSource` に加えるか
+
+Status: 追跡中（2027-01-01）
+Related: [seek](architecture/playback.md#seek)
+
 ### HE-AAC と、Apple 製エンコーダーの M4A を確かめていない
 
 fixture の AAC は FFmpeg のエンコーダーによる AAC-LC だけである。HE-AAC（SBR / PS）と、`iTunSMPB` だけで前後の余分を述べる M4A は、

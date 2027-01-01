@@ -2,16 +2,11 @@
 //!
 //! A media is the samples that follow each other, and its timestamps are notes about them, some of which are rounded
 //! (Matroska keeps milliseconds) and some wrong. So frames are numbered by counting. A timestamp is believed where there
-//! is nothing to count from, and where it differs from the count by more than its own coarseness: then something is
-//! missing, and the frames after the gap keep their place.
-
-use std::cmp::Ordering;
+//! is nothing to count from, and where it is ahead of the count by more than its own coarseness: then something is missing,
+//! and the frames after the gap keep their place. One that falls behind the count is not believed. Believing it would mean
+//! that the same sound comes twice, and throw away what may well be new.
 
 use ffmpeg_sys::{AV_NOPTS_VALUE, AVRational, av_rescale_q};
-
-/// How far a timestamp may fall behind the count, in seconds, before it is the clock of the stream that is taken to have
-/// jumped rather than the same sound to have come twice.
-const BACKWARD: i64 = 1;
 
 /// How long a gap may be, in seconds, before the clock is taken to have jumped.
 const FORWARD: i64 = 60;
@@ -60,18 +55,14 @@ impl Numbering {
         let number = match (stated, self.next) {
             (None, next) => next.unwrap_or(0),
             (Some(stated), None) => stated,
-            (Some(stated), Some(next)) => {
-                let second = i64::from(self.frames.den);
-                match (stated - next).cmp(&0) {
-                    _ if (stated - next).abs() <= self.tolerance => next,
-                    Ordering::Greater if stated - next <= FORWARD * second => stated,
-                    Ordering::Less if next - stated <= BACKWARD * second => stated,
-                    _ => {
-                        self.shift += next - stated;
-                        next
-                    }
+            (Some(stated), Some(next)) => match stated - next {
+                off if off.abs() <= self.tolerance => next,
+                gap if gap > 0 && gap <= FORWARD * i64::from(self.frames.den) => stated,
+                jump => {
+                    self.shift -= jump;
+                    next
                 }
-            }
+            },
         };
         self.next = Some(number + count as i64);
         number
@@ -116,7 +107,7 @@ mod tests {
         assert_eq!(numbering.number(0, 1_000), 0);
         assert_eq!(numbering.number(5_000, 1_000), 5_000);
         assert_eq!(numbering.number(AV_NOPTS_VALUE, 1_000), 6_000);
-        assert_eq!(numbering.number(6_500, 1_000), 6_500, "a stretch that comes twice is numbered as such");
+        assert_eq!(numbering.number(7_000, 1_000), 7_000);
     }
 
     #[test]
@@ -126,6 +117,12 @@ mod tests {
         assert_eq!(numbering.number(0, 1_000), 441_000);
         assert_eq!(numbering.number(1_000, 1_000), 442_000);
         assert_eq!(numbering.number(1 << 40, 1_000), 443_000);
+
+        // However little there was before.
+        let mut numbering = Numbering::new(0, SAMPLES, 44_100);
+        numbering.number(0, 5_000);
+        assert_eq!(numbering.number(0, 1_000), 5_000);
+        assert_eq!(numbering.number(1_000, 1_000), 6_000);
     }
 
     #[test]

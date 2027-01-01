@@ -60,11 +60,14 @@ impl HeardClock {
     pub fn heard_by(&self, now: Instant) -> Option<u64> {
         let line = self.lock();
         let (frame, at) = line.anchor?;
+        // Negative where the line, drawn on behind a gap, comes out before the first frame.
         let heard = match now.checked_duration_since(at) {
-            Some(since) => frame + duration_to_frames(since, self.rate),
-            None => frame.saturating_sub(duration_to_frames_up(at - now, self.rate)),
+            Some(since) => frame as i64 + duration_to_frames(since, self.rate) as i64,
+            None => frame as i64 - duration_to_frames_up(at - now, self.rate) as i64,
         };
-        if heard >= line.gap.frame { Some(heard) } else { Some((heard + line.gap.length).min(line.gap.frame)) }
+        let gap = (line.gap.frame as i64, line.gap.length as i64);
+        let heard = if heard >= gap.0 { heard } else { (heard + gap.1).min(gap.0) };
+        Some(heard.max(0) as u64)
     }
 
     /// When the first `frames` frames will have been heard.
@@ -168,6 +171,18 @@ mod tests {
         assert_eq!(clock.heard_by(start + ms(15)), Some(720));
         assert_eq!(clock.heard_by(start + ms(25)), Some(960), "during the silence");
         assert_eq!(clock.heard_by(start + ms(35)), Some(1_200));
+    }
+
+    #[test]
+    fn a_gap_longer_than_the_sound_before_it_does_not_move_that() {
+        let (clock, start) = clock();
+        // 10 ms of sound, 40 ms of silence, and sound again.
+        clock.record(0, start, None);
+        clock.record(480, start + ms(50), Some(Gap { frame: 480, length: 1_920 }));
+        assert_eq!(clock.heard_by(start - ms(5)), Some(0));
+        assert_eq!(clock.heard_by(start + ms(5)), Some(240));
+        assert_eq!(clock.heard_by(start + ms(20)), Some(480), "during the silence");
+        assert_eq!(clock.heard_by(start + ms(55)), Some(720));
     }
 
     #[test]

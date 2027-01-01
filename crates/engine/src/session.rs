@@ -21,7 +21,7 @@ use crate::{
     media::{ByteSource, Item, Length, MediaError, MediaInfo},
     output::{OutputError, StreamSpec},
     recorder::{Cue, Order, Orders, Voice, Written},
-    tape::{Cut, TapeEditor, TapeWriter},
+    tape::{Cut, Edition, TapeEditor, TapeWriter},
     time::{duration_to_frames, frames_to_duration},
 };
 
@@ -114,7 +114,8 @@ impl std::error::Error for PlaybackError {
 /// says it whenever someone wants to know.
 #[derive(Clone, Debug)]
 pub enum Event {
-    /// The media of a playing has been opened, the current one's or the next one's.
+    /// The media of a playing has been opened, the current one's or the next one's. Once more when it had to be opened again:
+    /// after a failure, and for the next one after a seek that came when its sound was being prepared already.
     Opened {
         /// Whose media it is.
         playing: PlayingId,
@@ -174,7 +175,8 @@ pub struct Snapshot {
     pub info: Option<Arc<MediaInfo>>,
 }
 
-/// The way to end whatever the bytes of a playing are still doing, whether they have been asked for yet or not.
+/// The way to end whatever the bytes of a playing are still doing, whether they have been asked for yet or not. Each
+/// opening has its own.
 #[derive(Clone, Default)]
 pub(crate) struct Cancel(Arc<Mutex<CancelState>>);
 
@@ -185,6 +187,11 @@ struct CancelState {
 }
 
 impl Cancel {
+    /// Whether the two are of the same opening.
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// These are the playing's bytes. `false` if it is not wanted any more.
     pub fn watch(&self, bytes: &Arc<dyn ByteSource>) -> bool {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -291,7 +298,10 @@ impl Track {
         let Some(from) = self.from else { return self.entry };
         let until = self.end.as_ref().map_or(u64::MAX, |end| end.until);
         let position = self.entry + frames_to_duration(frame.min(until).saturating_sub(from), rate);
-        self.within(position)
+        // Once it is counted, the length also holds for an entry that turned out to lie past it. Until then it is only what
+        // the media states, and what can be heard is there whatever that is.
+        let is_counted = self.end.as_ref().is_some_and(|end| end.failure.is_none());
+        if is_counted { self.within(position) } else { position }
     }
 
     /// `position`, or the end of the media if that is known to come before it.
@@ -336,6 +346,8 @@ pub(crate) struct Session {
     current: Option<Track>,
     next: Option<Track>,
     deck: Option<Deck>,
+    /// The latest edition of the last tape there was before this one.
+    last_edition: Edition,
     /// How much sound ends the buffering, on top of what the output takes as it starts.
     enough: Duration,
     /// Whether the output holds sound that is not wanted any more.
@@ -362,6 +374,7 @@ impl Session {
             current: None,
             next: None,
             deck: None,
+            last_edition: Edition::default(),
             enough: Duration::ZERO,
             stale: false,
             sounding: false,
@@ -428,14 +441,7 @@ impl Session {
             // `attach` and `opened` go by the entry.
             (Stage::Recording | Stage::Opening, _) => {}
             // It had failed. The recorder lets go of everything when it gets the new voice.
-            (Stage::Closed, _) => {
-                self.opens.push(current.open());
-                if let Some(next) = &mut self.next
-                    && matches!(next.stage, Stage::Recording)
-                {
-                    next.stage = Stage::Closed;
-                }
-            }
+            (Stage::Closed, _) => self.opens.push(current.open()),
         }
         self.tick(now);
         Ok(())
@@ -481,12 +487,15 @@ impl Session {
 
     // What the other threads report.
 
-    /// An [`Open`] came to an end.
-    pub fn opened(&mut self, id: PlayingId, outcome: Result<Voice, MediaError>, now: Instant) {
+    /// `open` came to an end.
+    pub fn opened(&mut self, open: &Open, outcome: Result<Voice, MediaError>, now: Instant) {
         self.tick(now);
+        let id = open.id;
         let is_current = self.current.as_ref().is_some_and(|current| current.id == id);
         let track = if is_current { &mut self.current } else { &mut self.next };
-        let Some(track) = track.as_mut().filter(|track| track.id == id && matches!(track.stage, Stage::Opening)) else {
+        // The playing alone does not tell: it may have failed meanwhile, and be tried again.
+        let is_awaited = |track: &&mut Track| matches!(track.stage, Stage::Opening) && track.cancel.is(&open.cancel);
+        let Some(track) = track.as_mut().filter(is_awaited) else {
             // Nobody is waiting for it any more.
             self.retire(outcome);
             return;
@@ -494,10 +503,6 @@ impl Session {
         match outcome {
             Ok(mut voice) => {
                 let info = Arc::new(voice.info().clone());
-                if track.sought {
-                    voice.start_at(track.entry);
-                }
-                track.entry = voice.start();
                 track.length = match info.length {
                     Length::Exact(frames) | Length::Estimated(frames) => {
                         Some(frames_to_duration(frames, info.sample_rate))
@@ -505,6 +510,10 @@ impl Session {
                     Length::Unknown => None,
                 };
                 track.length_is_exact = matches!(info.length, Length::Exact(_));
+                if track.sought {
+                    voice.start_at(track.within(track.entry));
+                }
+                track.entry = voice.start();
                 track.info = Some(info.clone());
                 track.stage = Stage::Open(voice);
                 self.events.push(Event::Opened { playing: id, info });
@@ -541,23 +550,16 @@ impl Session {
         }
         track.end = Some(End { seam, until, failure: failure.map(Arc::new) });
 
-        let cue = match self.next.as_mut().filter(|_| is_current && !failed) {
-            Some(next) => match mem::replace(&mut next.stage, Stage::Recording) {
+        let mut cue = Cue::Silence;
+        if let Some(next) = self.next.as_mut().filter(|_| is_current && !failed) {
+            match mem::replace(&mut next.stage, Stage::Recording) {
                 Stage::Open(voice) => {
                     next.from = Some(until);
-                    Cue::Next(voice)
+                    cue = Cue::Next(voice);
                 }
-                Stage::Recording => {
-                    next.from = Some(until);
-                    Cue::NextAgain
-                }
-                not_open => {
-                    next.stage = not_open;
-                    Cue::Silence
-                }
-            },
-            None => Cue::Silence,
-        };
+                not_open => next.stage = not_open,
+            }
+        }
         self.tick(now);
         cue
     }
@@ -576,7 +578,7 @@ impl Session {
         clock: Arc<HeardClock>,
         now: Instant,
     ) {
-        let cut = editor.cut_unread();
+        let cut = editor.cut_after(self.last_edition);
         self.orders.push(Order::Attach { tape: writer, spec });
         self.deck = Some(Deck { spec, tape: editor, open: false, clock, head: PlayHead::new(), cut });
         self.stale = false;
@@ -594,6 +596,7 @@ impl Session {
     pub fn detach(&mut self, now: Instant) {
         self.tick(now);
         let Some(deck) = self.deck.take() else { return };
+        self.last_edition = deck.cut.edition;
         let position = self.current.as_ref().map(|current| current.position(deck.head.heard(), deck.spec.sample_rate));
         if let (Some(current), Some(position), Phase::Buffering | Phase::Ready) =
             (&mut self.current, position, self.phase)
@@ -654,6 +657,12 @@ impl Session {
     /// which are the host's, and the host may be waiting for the session at that moment.
     pub fn take_retired(&mut self) -> Vec<Box<dyn Any + Send>> {
         mem::take(&mut self.retired)
+    }
+
+    /// How many frames of the tape the output has taken.
+    #[cfg(test)]
+    pub fn taken(&self) -> u64 {
+        self.deck.as_ref().map_or(0, |deck| deck.tape.claimed())
     }
 
     /// Whether the recorder is to say so whenever it has written something.
@@ -790,6 +799,9 @@ impl Session {
     }
 
     /// Nothing that is on the tape is to be heard any more. The sound of the current track begins anew.
+    ///
+    /// The recorder may be waiting for the bytes of what follows at this moment, and the current track must not have to wait
+    /// with it. So if that is with the recorder it is let go of, which ends the waiting, and opened again when it is needed.
     fn start_over(&mut self) {
         self.cut_everything();
         self.phase = Phase::Buffering;
@@ -798,9 +810,9 @@ impl Session {
             current.from = self.deck.as_ref().map(|deck| deck.cut.frame);
             current.end = None;
         }
-        if let Some(next) = &mut self.next {
-            next.from = None;
-            next.end = None;
+        if let Some(next) = self.next.take_if(|next| matches!(next.stage, Stage::Recording)) {
+            self.next = Some(next.closed_at(next.entry));
+            self.retire(next);
         }
     }
 
@@ -828,10 +840,11 @@ impl Session {
         if let (Some(deck), Some(current), Some(next)) = (&mut self.deck, &self.current, &mut self.next)
             && let Some(end) = current.end.as_ref().filter(|end| end.failure.is_none())
             && matches!(next.stage, Stage::Open(_))
+            // The tape ends with the current track, so the output cannot be past that.
+            && let Some(cut) = deck.tape.cut_between(end.seam, end.until)
             && let Stage::Open(voice) = mem::replace(&mut next.stage, Stage::Recording)
         {
-            let cut = deck.tape.cut_at(end.seam);
-            deck.cut = cut.unwrap_or(deck.cut);
+            deck.cut = cut;
             next.from = Some(end.until);
             self.orders.push(Order::Join { voice, cut });
         }
@@ -840,18 +853,9 @@ impl Session {
     /// Takes back what was to come next, unless it has begun.
     fn revoke_next(&mut self) -> Result<(), NotCurrent> {
         let (Some(current), Some(next)) = (&self.current, &self.next) else { return Ok(()) };
-        if matches!(next.stage, Stage::Recording) {
-            let cut = match (&mut self.deck, &current.end) {
-                (Some(deck), Some(end)) => {
-                    // At the seam, or at least where the current one's last frame is when the output is past that.
-                    let cut = deck.tape.cut_at(end.seam).or_else(|| deck.tape.cut_at(end.until)).ok_or(NotCurrent)?;
-                    deck.cut = cut;
-                    Some(cut)
-                }
-                // After a seek none of it is on the tape.
-                _ => None,
-            };
-            self.orders.push(Order::Unjoin { id: next.id, cut });
+        if let (Stage::Recording, Some(deck), Some(end)) = (&next.stage, &mut self.deck, &current.end) {
+            deck.cut = deck.tape.cut_between(end.seam, end.until).ok_or(NotCurrent)?;
+            self.orders.push(Order::Unjoin { id: next.id, cut: deck.cut });
         }
         let gone = self.next.take();
         self.retire(gone);

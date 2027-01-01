@@ -5,7 +5,13 @@ use std::sync::{Arc, Once};
 use drive_player_engine::{AudioReader, ByteSource, Length, MediaError, MediaInfo, MediaOpener, PcmBlock, Speaker};
 use ffmpeg_sys::*;
 
-use crate::{decoder::Decoder, input::Input, numbering::Numbering, samples};
+use crate::{
+    chain::{self, Chain, Part},
+    decoder::Decoder,
+    input::Input,
+    numbering::Numbering,
+    samples,
+};
 
 /// Opens media with FFmpeg.
 ///
@@ -19,7 +25,19 @@ impl MediaOpener for FfmpegOpener {
         static QUIET: Once = Once::new();
         // SAFETY: sets one number, which the linked FFmpeg shares with no one.
         QUIET.call_once(|| unsafe { av_log_set_level(AV_LOG_QUIET) });
-        Ok(Box::new(FfmpegReader::open(bytes, size)?))
+        let reader = FfmpegReader::open(bytes.clone(), size)?;
+        if reader.info.container == "ogg" {
+            let parts = chain::parts(&*bytes, size)?;
+            if parts.len() > 1 {
+                let open = |range| -> Result<Box<dyn AudioReader>, _> {
+                    let part = Part { bytes: bytes.clone(), range };
+                    let size = part.open()?;
+                    Ok(Box::new(FfmpegReader::open(Arc::new(part), size)?))
+                };
+                return Ok(Box::new(Chain::new(parts.into_iter().map(open).collect::<Result<_, MediaError>>()?)?));
+            }
+        }
+        Ok(Box::new(reader))
     }
 }
 
@@ -90,9 +108,9 @@ impl FfmpegReader {
         Ok(false)
     }
 
-    /// Goes to `from` and decodes up to `target`, and says whether what lies there was found: a demuxer may also end up
-    /// past it.
-    fn land(&mut self, from: i64, target: u64) -> Result<bool, MediaError> {
+    /// Goes to `from` and decodes up to `target`, and says where that led: to `target`, or to the end of the media if that
+    /// comes first. `None` if it did not come to either, since a demuxer may also end up past the one, or find nothing.
+    fn land(&mut self, from: i64, target: u64) -> Result<Option<u64>, MediaError> {
         self.ahead = None;
         self.input.seek(self.numbering.timestamp_of(from))?;
         self.decoder.flush();
@@ -100,21 +118,25 @@ impl FfmpegReader {
 
         let channels = self.info.speakers.len();
         let mut block = PcmBlock::default();
-        let mut landed = None;
+        let (mut landed, mut end) = (None, None);
         while self.decode(&mut block)? {
-            landed.get_or_insert(block.start);
-            let end = block.start + (block.samples.len() / channels) as u64;
-            if end <= target {
+            let landed = *landed.get_or_insert(block.start);
+            let block_end = block.start + (block.samples.len() / channels) as u64;
+            if block_end <= target {
+                end = Some(block_end);
                 continue;
             }
             let early = target.saturating_sub(block.start);
             block.samples.drain(..early as usize * channels);
             block.start += early;
             self.ahead = Some(block);
-            break;
+            return Ok((landed <= target).then_some(target));
         }
-        let past_the_end = self.info.length.frames().is_none_or(|length| target >= length);
-        Ok(landed.map_or(past_the_end, |landed| landed <= target))
+        let stated = match self.info.length {
+            Length::Exact(length) => Some(length).filter(|length| *length <= target),
+            _ => None,
+        };
+        Ok(end.or(stated))
     }
 }
 
@@ -123,17 +145,18 @@ impl AudioReader for FfmpegReader {
         &self.info
     }
 
-    fn seek(&mut self, frame: u64) -> Result<(), MediaError> {
+    fn seek(&mut self, frame: u64) -> Result<u64, MediaError> {
         let second = i64::from(self.info.sample_rate);
         // The preroll of the first frames is what the encoder put before them.
         let from = frame as i64 - self.preroll;
         // Not every demuxer finds every place: FFmpeg's for FLAC gives up within the last blocks of a file, where it
         // has nothing to compare with. Any earlier place will do as well, and only costs the decoding up to the target.
-        let mut outcome = Ok(());
+        let mut outcome = Ok(frame);
         for back in [0, second, 10 * second, frame as i64] {
             match self.land(from - back, frame) {
-                Ok(true) => return Ok(()),
-                Ok(false) => outcome = Ok(()),
+                Ok(Some(at)) => return Ok(at),
+                // Going on from there is better than nothing. What is missing in between is silence.
+                Ok(None) => outcome = Ok(frame),
                 Err(error @ MediaError::Io(_)) => return Err(error),
                 Err(error) => outcome = Err(error),
             }

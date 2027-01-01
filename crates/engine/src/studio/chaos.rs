@@ -54,6 +54,13 @@ fn run(seed: u64) {
             media.broken_at = Some(dice.roll(frames + 1));
         }
         media.unopenable = dice.roll(15) == 0;
+        if dice.roll(6) == 0 {
+            let stated = dice.roll(2 * frames + 1);
+            media.stated = Some(if dice.roll(2) == 0 { Length::Estimated(stated) } else { Length::Exact(stated) });
+        }
+        if dice.roll(6) == 0 {
+            media.stuck_at = Some(dice.roll(frames + 1));
+        }
         media
     };
 
@@ -103,11 +110,20 @@ fn run(seed: u64) {
             8 => studio.pause(),
             9 | 10 => studio.play(),
             _ => match dice.roll(4) {
-                0 => studio.unplug(),
+                0 => {
+                    studio.unplug();
+                    if dice.roll(2) == 0 && studio.desk.session.borrow().needs_output() {
+                        studio.open_output();
+                    }
+                }
                 1 => studio.stalled = !studio.stalled,
                 2 => studio.opening_stalled = !studio.opening_stalled,
                 _ => studio.stop(),
             },
+        }
+        // What the recorder was doing when the command came ends only now.
+        if dice.roll(2) == 0 && !studio.stalled {
+            studio.finish_record_steps(1);
         }
         for _ in 0..dice.roll(120) {
             studio.pass();
@@ -118,6 +134,7 @@ fn run(seed: u64) {
     // Left to itself, it comes to an end.
     studio.stalled = false;
     studio.opening_stalled = false;
+    studio.unstuck = true;
     studio.play();
     studio.pass_until(|studio| matches!(studio.phase(), Phase::Idle | Phase::Ended | Phase::Failed));
 }
@@ -133,8 +150,8 @@ fn check_position(studio: &mut Studio, known: &[Known], revoked: &[PlayingId], s
     let current = known.iter().find(|known| known.id == playing).unwrap();
     if snapshot.position.is_zero() {
         // The last frame of an item is heard, and the one that follows is the current one already.
-        let before = known.iter().rev().find(|known| known.media.number == media && known.id != playing).unwrap();
-        assert!(frame + 1 == before.media.frames, "seed {seed} at {time:?}: {playing:?} has not begun");
+        let is_last = |before: &Known| before.media.number == media && before.media.frames == frame + 1;
+        assert!(known.iter().any(is_last), "seed {seed} at {time:?}: {playing:?} has not begun");
         return;
     }
     assert_eq!(current.media.number, media, "seed {seed} at {time:?}: the wrong item is heard");

@@ -12,7 +12,10 @@ use std::{
     collections::VecDeque,
     io,
     num::NonZeroU64,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -54,19 +57,30 @@ pub(crate) struct TestMedia {
     pub broken_at: Option<u64>,
     /// The bytes cannot even be opened.
     pub unopenable: bool,
-    /// The length it says it has, when it only estimates it.
-    pub estimate: Option<u64>,
+    /// The length it says it has, if that is not the one it has.
+    pub stated: Option<Length>,
     /// A run of frames that is missing in the middle.
     pub hole: Option<(u64, u64)>,
+    /// Whoever reads on from this frame waits until the bytes are cancelled.
+    pub stuck_at: Option<u64>,
 }
 
 impl TestMedia {
     pub fn new(number: u64, frames: u64) -> Self {
-        Self { number, frames, rate: RATE, broken_at: None, unopenable: false, estimate: None, hole: None }
+        Self {
+            number,
+            frames,
+            rate: RATE,
+            broken_at: None,
+            unopenable: false,
+            stated: None,
+            hole: None,
+            stuck_at: None,
+        }
     }
 
     pub fn item(self) -> Item {
-        Item::new(TestBytes(MEDIA.with_borrow_mut(|media| {
+        Item::new(TestOrigin(MEDIA.with_borrow_mut(|media| {
             media.push(self);
             media.len() as u64 - 1
         })))
@@ -78,34 +92,50 @@ thread_local! {
     static MEDIA: RefCell<Vec<TestMedia>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Stands for the bytes of a [`TestMedia`]. Nobody reads them: their size says which one it is.
+/// Where the bytes of a [`TestMedia`] come from: its place among the test's media.
 #[derive(Clone, Copy)]
-struct TestBytes(u64);
+struct TestOrigin(u64);
 
-impl ByteOrigin for TestBytes {
+impl ByteOrigin for TestOrigin {
     fn source(&self) -> Arc<dyn ByteSource> {
-        Arc::new(*self)
+        Arc::new(TestBytes { media: self.0, cancelled: AtomicBool::new(false) })
     }
+}
+
+/// Stands for the bytes of a [`TestMedia`]. Nobody reads them: their size says which one it is.
+struct TestBytes {
+    media: u64,
+    cancelled: AtomicBool,
 }
 
 impl ByteSource for TestBytes {
     fn open(&self) -> io::Result<u64> {
-        Ok(self.0)
+        Ok(self.media)
     }
 
     fn read_at(&self, _: u64, _: &mut [u8]) -> io::Result<usize> {
-        Ok(0)
+        if self.cancelled.load(Ordering::Relaxed) { Err(io::ErrorKind::Interrupted.into()) } else { Ok(0) }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 }
 
 pub(crate) struct TestReader {
     media: TestMedia,
+    bytes: Arc<dyn ByteSource>,
+    /// The bytes the recorder waits for.
+    awaited: Awaited,
     info: MediaInfo,
     at: u64,
 }
 
+/// Bytes that somebody waits for in vain, until they are cancelled.
+type Awaited = Arc<Mutex<Option<Arc<dyn ByteSource>>>>;
+
 impl TestReader {
-    pub fn new(media: TestMedia) -> Self {
+    fn new(media: TestMedia, bytes: Arc<dyn ByteSource>, awaited: Awaited) -> Self {
         let info = MediaInfo {
             container: "test".into(),
             codec: "count".into(),
@@ -113,9 +143,9 @@ impl TestReader {
             speakers: vec![Speaker::FrontCenter],
             bits_per_sample: None,
             bit_rate: None,
-            length: media.estimate.map_or(Length::Exact(media.frames), Length::Estimated),
+            length: media.stated.unwrap_or(Length::Exact(media.frames)),
         };
-        Self { media, info, at: 0 }
+        Self { media, bytes, awaited, info, at: 0 }
     }
 }
 
@@ -124,9 +154,9 @@ impl AudioReader for TestReader {
         &self.info
     }
 
-    fn seek(&mut self, frame: u64) -> Result<(), MediaError> {
-        self.at = frame;
-        Ok(())
+    fn seek(&mut self, frame: u64) -> Result<u64, MediaError> {
+        self.at = frame.min(self.media.frames);
+        Ok(self.at)
     }
 
     fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
@@ -135,13 +165,20 @@ impl AudioReader for TestReader {
         {
             self.at = from + count;
         }
+        self.bytes.read_at(0, &mut [])?;
         if self.media.broken_at.is_some_and(|broken| self.at >= broken) {
             return Err(io::Error::from(io::ErrorKind::ConnectionReset).into());
         }
         let hole = self.media.hole.map(|(from, _)| from).filter(|from| *from > self.at).unwrap_or(u64::MAX);
-        let end = (self.at + BLOCK).min(self.media.frames).min(self.media.broken_at.unwrap_or(u64::MAX)).min(hole);
+        let broken = self.media.broken_at.unwrap_or(u64::MAX);
+        let stuck = self.media.stuck_at.filter(|stuck| *stuck > self.at).unwrap_or(u64::MAX);
+        let end = (self.at + BLOCK).min(self.media.frames).min(broken).min(stuck).min(hole);
         if self.at >= end {
             return Ok(false);
+        }
+        if end == stuck {
+            // These are the last frames there are, and the recorder is going to ask for more.
+            *self.awaited.lock().unwrap() = Some(self.bytes.clone());
         }
         block.start = self.at;
         block.samples.clear();
@@ -203,6 +240,9 @@ pub(crate) struct Studio {
     /// Openings wait until this is unset.
     pub opening_stalled: bool,
     opening: Vec<Open>,
+    awaited: Awaited,
+    /// Bytes that do not come have come after all.
+    pub unstuck: bool,
     pub heard: Vec<Heard>,
     pub events: Vec<Event>,
     /// How often the recorder had something to do.
@@ -235,6 +275,8 @@ impl Studio {
             recorder_pace: None,
             opening_stalled: false,
             opening: Vec::new(),
+            awaited: Awaited::default(),
+            unstuck: false,
             heard: Vec::new(),
             events: Vec::new(),
             recorder_steps: 0,
@@ -294,6 +336,16 @@ impl Studio {
         self.desk.now - self.begun
     }
 
+    /// How many frames the output has taken.
+    pub fn taken(&self) -> u64 {
+        self.desk.session.borrow().taken()
+    }
+
+    /// How many frames the output has taken that are not heard yet.
+    pub fn held(&self) -> usize {
+        self.device.len()
+    }
+
     /// The output's device is gone.
     pub fn unplug(&mut self) {
         self.sound = None;
@@ -306,6 +358,8 @@ impl Studio {
     pub fn settle(&mut self) {
         loop {
             self.session(Session::tick);
+            let retired = self.desk.session.borrow_mut().take_retired();
+            drop(retired);
             let (opens, events, step, needs_output) = {
                 let mut session = self.desk.session.borrow_mut();
                 let step = session.device_step(self.running, self.desk.now);
@@ -331,8 +385,7 @@ impl Studio {
             if !self.opening_stalled {
                 for request in std::mem::take(&mut self.opening) {
                     busy = true;
-                    let outcome = open(&request);
-                    self.session(|session, now| session.opened(request.id, outcome, now));
+                    self.finish_opening(request);
                 }
             }
             busy |= self.record();
@@ -340,6 +393,41 @@ impl Studio {
                 return;
             }
         }
+    }
+
+    fn finish_opening(&mut self, request: Open) {
+        let outcome = open(&request, self.awaited.clone());
+        self.session(|session, now| session.opened(&request, outcome, now));
+    }
+
+    /// Finishes the opening that has been waiting longest.
+    pub fn finish_first_opening(&mut self) {
+        let request = self.opening.remove(0);
+        self.finish_opening(request);
+    }
+
+    /// Lets the recorder do `steps` small pieces of work, without a look at its orders after the first.
+    pub fn record_steps(&mut self, steps: usize) {
+        while let Some(order) = self.orders.take() {
+            self.recorder.obey(order);
+        }
+        self.finish_record_steps(steps);
+    }
+
+    /// As [`record_steps`](Self::record_steps), for work that had begun before the latest orders came.
+    pub fn finish_record_steps(&mut self, steps: usize) {
+        for _ in 0..steps {
+            if !self.is_stuck() {
+                self.recorder.step(&self.desk);
+            }
+        }
+    }
+
+    /// Whether the recorder waits for bytes that do not come.
+    fn is_stuck(&self) -> bool {
+        let mut awaited = self.awaited.lock().unwrap();
+        awaited.take_if(|bytes| self.unstuck || bytes.read_at(0, &mut []).is_err());
+        awaited.is_some()
     }
 
     /// Lets the recorder work until it would sleep.
@@ -352,6 +440,9 @@ impl Studio {
         let allowed = self.recorder_pace.map(|pace| self.time().as_millis() as u64 / PERIOD.as_millis() as u64 * pace);
         loop {
             if allowed.is_some_and(|allowed| self.recorder_steps as u64 / 2 * BLOCK > allowed) {
+                return busy;
+            }
+            if self.is_stuck() {
                 return busy;
             }
             while let Some(order) = self.orders.take() {
@@ -448,11 +539,15 @@ pub(crate) fn frames(number: u64, range: std::ops::Range<u64>) -> Vec<Heard> {
     range.map(|frame| Heard::Frame(number, frame)).collect()
 }
 
-fn open(request: &Open) -> Result<Voice, MediaError> {
-    let index = request.item.origin.source().open()?;
+fn open(request: &Open, awaited: Awaited) -> Result<Voice, MediaError> {
+    let bytes = request.item.origin.source();
+    if !request.cancel.watch(&bytes) {
+        return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+    }
+    let index = bytes.open()?;
     let media = MEDIA.with_borrow(|media| media[index as usize]);
     if media.unopenable {
         return Err(MediaError::Unsupported("as asked for".into()));
     }
-    Voice::new(request.id, Box::new(TestReader::new(media)), request.item.start)
+    Voice::new(request.id, Box::new(TestReader::new(media, bytes, awaited)), request.item.start)
 }

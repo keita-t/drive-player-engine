@@ -44,7 +44,8 @@ fn a_seek_gives_the_same_frames_as_playing_up_to_there() {
         let end = fixture.frames;
         // Back and forth, so that no target profits from the one before.
         for target in [end / 2, 0, end - 1, 1, end / 3, end * 9 / 10, 1_152, end / 5] {
-            reader.seek(target).unwrap_or_else(|error| panic!("{} to frame {target}: {error}", fixture.file));
+            let at = reader.seek(target).unwrap_or_else(|error| panic!("{} to frame {target}: {error}", fixture.file));
+            assert_eq!(at, target, "{}", fixture.file);
             let rest = read_from(&mut *reader, target).unwrap_or_else(|error| panic!("{}: {error}", fixture.file));
             let expected = &all[target as usize * 2..];
             assert_eq!(rest.len(), expected.len(), "{} from frame {target}", fixture.file);
@@ -59,7 +60,8 @@ fn past_the_end_there_is_nothing() {
     for fixture in fixtures() {
         let mut reader = fixture.open();
         for target in [fixture.frames, fixture.frames + 100_000] {
-            reader.seek(target).unwrap_or_else(|error| panic!("{} to frame {target}: {error}", fixture.file));
+            let at = reader.seek(target).unwrap_or_else(|error| panic!("{} to frame {target}: {error}", fixture.file));
+            assert_eq!(at, fixture.frames, "{} to frame {target}", fixture.file);
             assert!(!reader.read(&mut PcmBlock::default()).unwrap(), "{} at frame {target}", fixture.file);
         }
         reader.seek(0).unwrap();
@@ -95,6 +97,14 @@ fn a_length_that_nothing_states_is_an_estimate() {
     // What the encoder added is in it: there is no telling how much that is.
     assert!((30_011..30_011 + 4 * 1_152).contains(&frames), "{frames} frames");
     assert!(estimate.abs_diff(frames) < 2 * 1_152, "{estimate} instead of {frames}");
+
+    // Going past the end is one way to find out.
+    for past in [1, 5_000, 1_000_000] {
+        assert_eq!(reader.seek(frames + past).unwrap(), frames, "{past} frames past the end");
+        assert!(!reader.read(&mut PcmBlock::default()).unwrap());
+    }
+    assert_eq!(reader.seek(frames / 2).unwrap(), frames / 2);
+    assert_eq!(read_from(&mut *reader, frames / 2).unwrap().len() as u64 / 2, frames - frames / 2);
 }
 
 #[test]

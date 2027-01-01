@@ -219,7 +219,7 @@ struct Shared {
     /// Whether the session has to know of every bit of sound that is written. It does for a moment, until there is
     /// enough to begin; asking the session itself each time would be a lock per decoded block.
     waiting_for_sound: AtomicBool,
-    /// The number of the last stream that broke ([`Control::streams`]).
+    /// The number of the newest stream that broke ([`Control::streams`]).
     lost_stream: AtomicU64,
     closing: AtomicBool,
     volume: Arc<Volume>,
@@ -367,7 +367,7 @@ impl Control {
         let (shared, media) = (self.shared.clone(), self.media.clone());
         spawn("engine-open", move || {
             let outcome = open(&*media, &request);
-            shared.with_session(|session, now| session.opened(request.id, outcome, now));
+            shared.with_session(|session, now| session.opened(&request, outcome, now));
         });
     }
 
@@ -392,7 +392,8 @@ impl Control {
         let shared = Arc::downgrade(&self.shared);
         let alarm = OutputAlarm::new(move || {
             if let Some(shared) = shared.upgrade() {
-                shared.lost_stream.store(number, Ordering::Release);
+                // An older stream may say so as late as this, and is not to hide that the newer one did.
+                shared.lost_stream.fetch_max(number, Ordering::AcqRel);
                 drop(shared.lock());
                 shared.changed.notify_all();
             }
