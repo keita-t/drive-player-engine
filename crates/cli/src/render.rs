@@ -17,24 +17,48 @@ const PERIOD_FRAMES: usize = 480;
 /// Writes a WAV file of 32-bit float samples, as fast as the sound comes.
 pub struct WavOutput {
     path: PathBuf,
+    outcome: Outcome,
 }
 
 impl WavOutput {
     pub fn new(path: &str) -> Self {
-        Self { path: path.into() }
+        Self { path: path.into(), outcome: Outcome::default() }
+    }
+
+    /// What became of the file, which is settled only when the output is gone.
+    pub fn outcome(&self) -> Outcome {
+        self.outcome.clone()
+    }
+}
+
+/// Why the file could not be written, if it could not.
+#[derive(Clone, Default)]
+pub struct Outcome(Arc<Mutex<Option<String>>>);
+
+impl Outcome {
+    pub fn check(&self) -> Result<(), OutputError> {
+        let failure = self.0.lock().unwrap().clone();
+        failure.map_or(Ok(()), |failure| Err(OutputError::new(format!("the file could not be written: {failure}"))))
     }
 }
 
 impl AudioOutput for WavOutput {
     fn spec(&mut self) -> Result<StreamSpec, OutputError> {
+        // The engine asks for another stream when one broke. This one would break as well.
+        self.outcome.check()?;
         Ok(SPEC)
     }
 
     fn open(&mut self, sound: SoundSource) -> Result<Box<dyn AudioStream>, OutputError> {
         let file = File::create(&self.path).map_err(OutputError::new)?;
         let state = Arc::new((Mutex::new(State::Stopped), Condvar::new()));
-        let writing = state.clone();
-        let thread = thread::spawn(move || write(&writing, sound, file));
+        let (writing, outcome, alarm) = (state.clone(), self.outcome.clone(), sound.alarm());
+        let thread = thread::spawn(move || {
+            if let Err(error) = write(&writing, sound, file) {
+                *outcome.0.lock().unwrap() = Some(error.to_string());
+                alarm.stream_lost();
+            }
+        });
         Ok(Box::new(WavStream { state, thread: Some(thread) }))
     }
 }
@@ -48,7 +72,7 @@ enum State {
 
 struct WavStream {
     state: Arc<(Mutex<State>, Condvar)>,
-    thread: Option<JoinHandle<io::Result<()>>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl WavStream {
@@ -73,8 +97,8 @@ impl AudioStream for WavStream {
 impl Drop for WavStream {
     fn drop(&mut self) {
         self.set(State::Closed);
-        if let Some(Ok(Err(error))) = self.thread.take().map(JoinHandle::join) {
-            eprintln!("dpe: the file could not be written: {error}");
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
@@ -82,7 +106,7 @@ impl Drop for WavStream {
 fn write(state: &(Mutex<State>, Condvar), mut sound: SoundSource, file: File) -> io::Result<()> {
     let mut file = BufWriter::new(file);
     let mut frames = 0;
-    write_header(&mut file, frames)?;
+    write_header(&mut file, 0)?;
     let mut period = [0.0; PERIOD_FRAMES * SPEC.channels as usize];
     loop {
         let taken = {
@@ -98,20 +122,31 @@ fn write(state: &(Mutex<State>, Condvar), mut sound: SoundSource, file: File) ->
         for sample in &period[..taken * usize::from(SPEC.channels)] {
             file.write_all(&sample.to_le_bytes())?;
         }
-        frames += taken as u32;
+        frames += taken as u64;
+        data_size(frames)?;
         if taken < PERIOD_FRAMES {
             // The decoder is behind. Waiting for it is not silence that anyone would have heard.
             thread::sleep(Duration::from_millis(1));
         }
     }
     file.seek(SeekFrom::Start(0))?;
-    write_header(&mut file, frames)?;
+    write_header(&mut file, data_size(frames)?)?;
     file.flush()
 }
 
-fn write_header(file: &mut impl Write, frames: u32) -> io::Result<()> {
-    let frame_size = u32::from(SPEC.channels) * 4;
-    let size = frames * frame_size;
+/// How many bytes a frame takes.
+const FRAME_SIZE: u32 = SPEC.channels as u32 * 4;
+
+/// How many bytes `frames` frames take, as far as the header can say that.
+fn data_size(frames: u64) -> io::Result<u32> {
+    u32::try_from(frames * u64::from(FRAME_SIZE))
+        .ok()
+        .filter(|size| size.checked_add(36).is_some())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::FileTooLarge, "a WAV file holds no more than 4 GiB"))
+}
+
+/// The header of a file with `size` bytes of sound.
+fn write_header(file: &mut impl Write, size: u32) -> io::Result<()> {
     file.write_all(b"RIFF")?;
     file.write_all(&(36 + size).to_le_bytes())?;
     file.write_all(b"WAVEfmt ")?;
@@ -119,8 +154,8 @@ fn write_header(file: &mut impl Write, frames: u32) -> io::Result<()> {
     file.write_all(&3_u16.to_le_bytes())?; // IEEE float
     file.write_all(&SPEC.channels.to_le_bytes())?;
     file.write_all(&SPEC.sample_rate.to_le_bytes())?;
-    file.write_all(&(SPEC.sample_rate * frame_size).to_le_bytes())?;
-    file.write_all(&(frame_size as u16).to_le_bytes())?;
+    file.write_all(&(SPEC.sample_rate * FRAME_SIZE).to_le_bytes())?;
+    file.write_all(&(FRAME_SIZE as u16).to_le_bytes())?;
     file.write_all(&32_u16.to_le_bytes())?;
     file.write_all(b"data")?;
     file.write_all(&size.to_le_bytes())
