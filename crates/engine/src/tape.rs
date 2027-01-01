@@ -282,6 +282,11 @@ impl TapeEditor {
         (claimed, claimed + word.unread() as u64)
     }
 
+    /// How many frames the tape can hold.
+    pub fn capacity(&self) -> usize {
+        self.tape.frames()
+    }
+
     /// The first frame the output has not taken.
     pub fn claimed(&self) -> u64 {
         self.ends().0

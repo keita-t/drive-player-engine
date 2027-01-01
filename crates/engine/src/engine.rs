@@ -41,7 +41,8 @@ use crate::{
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     /// How much finished sound is kept at least, besides what the output takes at once. It is refilled when half of it is
-    /// used up, in one go: in between no decoder runs, and the processor can sleep.
+    /// used up, in one go: in between no decoder runs, and the processor can sleep. Together they are at most 8 388 608
+    /// frames, which is less than three minutes at 48 kHz and eleven seconds at 768 kHz.
     pub buffer: Duration,
     /// How much of it has to be there for a playing to begin.
     pub start_buffer: Duration,

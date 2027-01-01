@@ -834,3 +834,13 @@ fn nothing_at_all_is_not_enough_to_begin_with() {
     });
     done.recv_timeout(Duration::from_secs(20)).expect("the session does not come to rest");
 }
+
+#[test]
+fn a_full_tape_is_enough_to_begin_with_whatever_was_asked_for() {
+    // An output that takes more at once than a tape can hold at all.
+    let mut studio = Studio::with_latency(Duration::from_secs(1_100));
+    studio.load(TestMedia::new(1, 1_200 * SECOND).item(), false);
+    studio.pass();
+    let snapshot = studio.snapshot();
+    assert_eq!(snapshot.phase, Phase::Ready, "{:?} are ready to be heard", snapshot.buffered);
+}

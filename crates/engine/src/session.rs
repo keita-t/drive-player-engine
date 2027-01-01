@@ -757,8 +757,10 @@ impl Session {
             Phase::Buffering => {
                 let written = deck.tape.written();
                 let ready = written.saturating_sub(deck.tape.claimed().max(from));
-                // What the output takes as it starts is gone at once, and the rest has to last until more is written.
-                let enough = duration_to_frames(deck.spec.latency + self.enough, deck.spec.sample_rate).max(1);
+                // What the output takes as it starts is gone at once, and the rest has to last until more is written. At least
+                // there has to be something, and there cannot be more than the tape holds.
+                let enough = duration_to_frames(deck.spec.latency + self.enough, deck.spec.sample_rate);
+                let enough = enough.clamp(1, deck.tape.capacity() as u64);
                 if ready >= enough || current.end.as_ref().is_some_and(|end| written >= end.until) {
                     self.phase = Phase::Ready;
                     return true;
