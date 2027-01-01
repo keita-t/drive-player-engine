@@ -1,0 +1,36 @@
+# The parts of FFmpeg that are built: one "<kind> <name>" per line, in configure's own names
+# (./configure --list-demuxers, --list-decoders, --list-parsers). Everything that is not listed is left out.
+#
+# This list is where the engine's formats are decided. To add one, name its parts here, run build.sh, and
+# give it a fixture (fixtures/generate.py): the format tests then hold it to the same rules as the others.
+
+# WAV
+demuxer wav
+decoder pcm_u8
+decoder pcm_s16le
+decoder pcm_s24le
+decoder pcm_s32le
+decoder pcm_f32le
+
+# FLAC
+demuxer flac
+parser flac
+decoder flac
+
+# MP3
+demuxer mp3
+parser mpegaudio
+decoder mp3float
+
+# MP4 / M4A, with AAC or ALAC
+demuxer mov
+parser aac
+decoder aac
+decoder alac
+
+# Ogg, with Vorbis, Opus or FLAC
+demuxer ogg
+parser vorbis
+parser opus
+decoder vorbis
+decoder opus

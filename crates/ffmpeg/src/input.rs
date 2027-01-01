@@ -1,0 +1,242 @@
+//! Reading a media's packets from a [`ByteSource`].
+
+use std::{
+    ffi::{CStr, c_int, c_void},
+    io,
+    panic::{AssertUnwindSafe, catch_unwind},
+    ptr, slice,
+    sync::Arc,
+};
+
+use drive_player_engine::{ByteSource, MediaError};
+use ffmpeg_sys::*;
+
+use crate::error::{check, message};
+
+/// How much is read at once. Every read may be a call into the host's language or a request to a server, and a
+/// compressed second of music is some tens of kilobytes.
+const READ_SIZE: c_int = 64 * 1024;
+
+/// The bytes as FFmpeg reads them: a cursor over a [`ByteSource`].
+///
+/// To FFmpeg a read that fails and the end of a file are the same: a demuxer that runs into either gives the packets it
+/// has and then reports the end. So the failure is kept here, and whoever is told of an end asks whether it was one.
+struct Cursor {
+    bytes: Arc<dyn ByteSource>,
+    size: u64,
+    position: u64,
+    failure: Option<io::Error>,
+}
+
+impl Cursor {
+    fn read(&mut self, buffer: &mut [u8]) -> c_int {
+        let left = self.size.saturating_sub(self.position);
+        if left == 0 {
+            return AVERROR_EOF;
+        }
+        let wanted = buffer.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let read = match self.bytes.read_at(self.position, &mut buffer[..wanted]) {
+            Ok(0) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the bytes end before their stated size")),
+            read => read,
+        };
+        match read {
+            Ok(read) => {
+                self.position += read as u64;
+                read as c_int
+            }
+            Err(error) => {
+                self.failure = Some(error);
+                averror(libc::EIO)
+            }
+        }
+    }
+
+    fn seek(&mut self, offset: i64, whence: c_int) -> i64 {
+        if whence & AVSEEK_SIZE != 0 {
+            return self.size as i64;
+        }
+        let base = match whence {
+            libc::SEEK_SET => 0,
+            libc::SEEK_CUR => self.position,
+            libc::SEEK_END => self.size,
+            _ => return averror(libc::EINVAL).into(),
+        };
+        match base.checked_add_signed(offset) {
+            Some(position) => {
+                self.position = position;
+                position as i64
+            }
+            None => averror(libc::EINVAL).into(),
+        }
+    }
+}
+
+/// # Safety
+///
+/// Called by FFmpeg with the cursor an [`Input`] gave it and a buffer of `size` bytes.
+unsafe extern "C" fn read(cursor: *mut c_void, buffer: *mut u8, size: c_int) -> c_int {
+    // A panic must not unwind into C.
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `Input` keeps the cursor alive for as long as FFmpeg can call this, and uses it only between calls.
+        let (cursor, buffer) =
+            unsafe { (&mut *cursor.cast::<Cursor>(), slice::from_raw_parts_mut(buffer, size as usize)) };
+        cursor.read(buffer)
+    }))
+    .unwrap_or(AVERROR_BUG)
+}
+
+/// # Safety
+///
+/// As for [`read`].
+unsafe extern "C" fn seek(cursor: *mut c_void, offset: i64, whence: c_int) -> i64 {
+    // SAFETY: as in `read`.
+    let cursor = unsafe { &mut *cursor.cast::<Cursor>() };
+    cursor.seek(offset, whence)
+}
+
+/// A media opened by FFmpeg, and the audio stream of it that is played.
+pub(crate) struct Input {
+    context: *mut AVFormatContext,
+    io: *mut AVIOContext,
+    /// Owned; FFmpeg has a copy of this pointer.
+    cursor: *mut Cursor,
+    stream: usize,
+    /// The timestamp of the stream's first packet, once it was read.
+    beginning: Option<i64>,
+}
+
+// SAFETY: FFmpeg's contexts may be used from any thread, by one at a time, which owning them ensures.
+unsafe impl Send for Input {}
+
+impl Input {
+    pub fn open(bytes: Arc<dyn ByteSource>, size: u64) -> Result<Self, MediaError> {
+        let cursor = Box::into_raw(Box::new(Cursor { bytes, size, position: 0, failure: None }));
+        // SAFETY: each pointer is FFmpeg's own, checked before it is used, and freed by `drop` whatever happens next:
+        // `input` owns them from the start.
+        unsafe {
+            let buffer = av_malloc(READ_SIZE as usize).cast::<u8>();
+            let io = avio_alloc_context(buffer, READ_SIZE, 0, cursor.cast(), Some(read), None, Some(seek));
+            let mut input = Self { context: ptr::null_mut(), io, cursor, stream: 0, beginning: None };
+            let context = avformat_alloc_context();
+            if buffer.is_null() || io.is_null() || context.is_null() {
+                avformat_free_context(context);
+                return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
+            }
+            (*context).pb = io;
+            input.context = context;
+            // On failure this frees the context and clears the pointer.
+            let opened = avformat_open_input(&mut input.context, ptr::null(), ptr::null(), ptr::null_mut());
+            check(opened).map_err(|code| input.failure_or(|| MediaError::Unsupported(message(code))))?;
+            let described = avformat_find_stream_info(input.context, ptr::null_mut());
+            check(described).map_err(|code| input.failure_or(|| MediaError::Corrupt(message(code))))?;
+            // A file that was cut off in transit is no smaller file.
+            if let Some(failure) = input.take_failure() {
+                return Err(failure);
+            }
+            input.select_audio()?;
+            Ok(input)
+        }
+    }
+
+    /// Chooses the stream to play and has the demuxer leave out all others.
+    fn select_audio(&mut self) -> Result<(), MediaError> {
+        // SAFETY: the context is open, and `streams` holds `nb_streams` valid pointers.
+        unsafe {
+            let stream = av_find_best_stream(self.context, AVMEDIA_TYPE_AUDIO, -1, -1, ptr::null_mut(), 0);
+            self.stream =
+                usize::try_from(stream).map_err(|_| MediaError::Unsupported("there is no audio in it".into()))?;
+            for index in 0..(*self.context).nb_streams as usize {
+                if index != self.stream {
+                    (**(*self.context).streams.add(index)).discard = AVDISCARD_ALL;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn format(&self) -> &AVFormatContext {
+        // SAFETY: open for as long as `self` is.
+        unsafe { &*self.context }
+    }
+
+    pub fn stream(&self) -> &AVStream {
+        // SAFETY: `select_audio` chose one of the context's streams.
+        unsafe { &**self.format().streams.add(self.stream) }
+    }
+
+    /// The container's name.
+    pub fn container(&self) -> String {
+        // SAFETY: an open context has an input format, and its name is a static string.
+        unsafe { CStr::from_ptr((*self.format().iformat).name) }.to_string_lossy().into_owned()
+    }
+
+    /// The name of the audio's codec.
+    pub fn codec(&self) -> String {
+        // SAFETY: a stream describes its codec, and the name is a static string for any value.
+        unsafe { CStr::from_ptr(avcodec_get_name((*self.stream().codecpar).codec_id)) }.to_string_lossy().into_owned()
+    }
+
+    /// Reads the next packet of the audio stream into `packet`, which holds none; `false` at the end.
+    pub fn read(&mut self, packet: *mut AVPacket) -> Result<bool, MediaError> {
+        loop {
+            // SAFETY: the context is open, and `packet` is the caller's own.
+            let code = unsafe { av_read_frame(self.context, packet) };
+            // Before anything else: after a failed read neither an end nor a packet is what it seems.
+            if let Some(failure) = self.take_failure() {
+                // SAFETY: `packet` is valid, and empty if nothing was read.
+                unsafe { av_packet_unref(packet) };
+                return Err(failure);
+            }
+            match code {
+                AVERROR_EOF => return Ok(false),
+                0.. => {
+                    // SAFETY: the packet was just read.
+                    let (stream, timestamp) = unsafe { ((*packet).stream_index as usize, (*packet).pts) };
+                    if stream == self.stream {
+                        self.beginning.get_or_insert(timestamp);
+                        return Ok(true);
+                    }
+                    // SAFETY: as above.
+                    unsafe { av_packet_unref(packet) };
+                }
+                code => return Err(MediaError::Corrupt(message(code))),
+            }
+        }
+    }
+
+    /// Moves to the last place the audio can be decoded from at or before `timestamp`.
+    pub fn seek(&mut self, timestamp: i64) -> Result<(), MediaError> {
+        // There is nothing before the first packet, and some demuxers refuse to look for it.
+        let timestamp = timestamp.max(self.beginning.unwrap_or(i64::MIN));
+        // SAFETY: the context is open, and the stream is one of its own.
+        let code = unsafe { avformat_seek_file(self.context, self.stream as c_int, i64::MIN, timestamp, timestamp, 0) };
+        check(code)
+            .map_err(|code| self.failure_or(|| MediaError::Corrupt(format!("cannot seek: {}", message(code)))))?;
+        self.take_failure().map_or(Ok(()), Err)
+    }
+
+    /// The failure of the bytes, if they failed since this was last asked.
+    fn take_failure(&mut self) -> Option<MediaError> {
+        // SAFETY: the cursor lives as long as `self`, and FFmpeg uses it only during the calls above.
+        unsafe { (*self.cursor).failure.take() }.map(MediaError::Io)
+    }
+
+    fn failure_or(&mut self, otherwise: impl FnOnce() -> MediaError) -> MediaError {
+        self.take_failure().unwrap_or_else(otherwise)
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns these. Closing the context leaves an I/O context that was given to it alone; its buffer may
+        // have been replaced since it was allocated, so it is the context's current one that is freed.
+        unsafe {
+            avformat_close_input(&mut self.context);
+            if !self.io.is_null() {
+                av_free((*self.io).buffer.cast());
+                avio_context_free(&mut self.io);
+            }
+            drop(Box::from_raw(self.cursor));
+        }
+    }
+}

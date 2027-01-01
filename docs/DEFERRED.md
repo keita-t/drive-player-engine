@@ -27,4 +27,34 @@ Related: [正本文書](architecture/README.md)
 Trace: `issue-or-change-id`
 -->
 
-現在、登録済みの項目はない。
+### クロスフェード
+
+前の曲の終わりと次の曲の始まりを重ねる。DrivePlayer では、libVLC の曲間の隙間を目立たなくする代替策として使われていた。このエンジンは
+隙間を作らないため、その目的では要らない。重ねる間は二曲を同時にデコードし、`set_next` を受け付ける期限も早まる。
+
+Revisit when: 演出として重ねたいという需要が出たとき
+Related: [再生の進行](architecture/playback.md#現在の曲と次の曲)
+
+### C ABI
+
+Swift、C#、C++ などから使うための C の関数と header。中核の口は trait と値だけなので、薄い crate として追加できる。今の利用者は Rust と
+Android（JNI）だけで、使う相手のいない公開契約を保守することになるため見送った。
+
+Revisit when: Rust と JVM 以外から使う結合層を作るとき
+Related: [公開 API](architecture/README.md#公開-api)
+
+### 3 チャンネル以上の出力
+
+5.1 などの音源を、そのままのチャンネルで出力する。現在は stereo にまとめる。口がチャンネルの並びを伝えていないため、`StreamSpec` に
+並びを加える必要がある。
+
+Revisit when: 多チャンネルの出力機器で使う需要が出たとき
+Related: [時間管理](architecture/timeline.md#サンプルレートの変換)
+
+### 圧縮音声のオフロード再生
+
+Android などで、デコードを音声 DSP に任せ、CPU を長く眠らせる。位置、継ぎ目、対応形式が端末の実装に依存し、このエンジンが保証する性質を
+保てない。
+
+Revisit when: 画面を消した再生の電力が、デコードのまとめ処理では足りないと分かったとき
+Related: [電力](architecture/playback.md#電力)

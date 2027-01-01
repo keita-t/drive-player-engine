@@ -1,0 +1,17 @@
+[package]
+name = "drive-player-engine-ffmpeg-sys"
+description = "FFmpeg's C interface, as far as the engine uses it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+# One copy of the libraries per program; also how dependents learn where they are (DEP_FFMPEG_DPE_LIB_DIR).
+links = "ffmpeg-dpe"
+
+[lib]
+name = "ffmpeg_sys"
+
+[lints]
+workspace = true

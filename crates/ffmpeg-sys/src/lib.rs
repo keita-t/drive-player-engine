@@ -1,0 +1,38 @@
+//! FFmpeg's C interface, as far as the engine uses it.
+//!
+//! `bindings.rs` is written by `generate.sh` from the headers of the release in `third-party/ffmpeg`. Here is only what
+//! the headers define in ways that cannot be translated by themselves.
+
+#[allow(missing_docs, non_camel_case_types, non_snake_case, non_upper_case_globals)]
+#[allow(clippy::all, clippy::undocumented_unsafe_blocks)]
+mod bindings;
+
+pub use bindings::*;
+
+use std::os::raw::c_int;
+
+/// The timestamp of something that has none.
+pub const AV_NOPTS_VALUE: i64 = i64::MIN;
+
+/// To [`av_log_set_level`]: nothing is written anywhere.
+pub const AV_LOG_QUIET: c_int = -8;
+
+/// To [`avio_alloc_context`]'s `seek`: asks for the size instead of seeking.
+pub const AVSEEK_SIZE: c_int = 0x10000;
+
+/// An error code made of four characters.
+const fn error_tag(tag: [u8; 4]) -> c_int {
+    -i32::from_le_bytes(tag)
+}
+
+/// The end of the file, or of what a decoder has to give.
+pub const AVERROR_EOF: c_int = error_tag(*b"EOF ");
+/// The data is not what its format says it is.
+pub const AVERROR_INVALIDDATA: c_int = error_tag(*b"INDA");
+/// FFmpeg found itself doing something its authors did not foresee.
+pub const AVERROR_BUG: c_int = error_tag(*b"BUG!");
+
+/// The code for a system error number.
+pub const fn averror(errno: c_int) -> c_int {
+    -errno
+}

@@ -1,0 +1,69 @@
+name: Build
+
+# Holds every change to what scripts/check.sh asks for, on the two processors the engine runs on.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces the run of the one before. Every commit of the main branch gets a result.
+concurrency:
+  group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # A fixed version, since a newer clippy finds new things: they are to come with a change, and not overnight.
+          - name: Linux, x86-64
+            os: ubuntu-24.04
+            rust: 1.101.0
+            parts: format lint test model docs
+          - name: Linux, ARM
+            os: ubuntu-24.04-arm
+            rust: 1.101.0
+            parts: test model
+          # As rust-version in Cargo.toml says.
+          - name: Linux, the oldest Rust
+            os: ubuntu-24.04
+            rust: 1.96.0
+            parts: test
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install packages
+        run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends libasound2-dev nasm
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install ${{ matrix.rust }} --profile minimal --component rustfmt --component clippy
+          rustup default ${{ matrix.rust }}
+
+      # build.sh itself sees whether what was restored is what its recipe makes.
+      - name: Restore FFmpeg
+        uses: actions/cache@v6
+        with:
+          path: .local_build/ffmpeg/*-linux-gnu
+          key: ffmpeg-${{ runner.arch }}-${{ hashFiles('third-party/ffmpeg/**') }}
+
+      - name: Build FFmpeg
+        run: third-party/ffmpeg/build.sh
+
+      - name: Check
+        run: scripts/check.sh ${{ matrix.parts }}
