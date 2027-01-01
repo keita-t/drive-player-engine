@@ -9,6 +9,7 @@ const LIBRARIES: [(&str, u32); 4] = [("avformat", 63), ("avcodec", 63), ("swresa
 fn main() {
     let target = env::var("TARGET").unwrap();
     println!("cargo:rerun-if-env-changed=FFMPEG_PREFIX");
+    println!("cargo:rerun-if-env-changed=DPE_BUILD_DIR");
     println!("cargo:rerun-if-changed=build.rs");
 
     let prefix = env::var_os("FFMPEG_PREFIX").map_or_else(|| default_prefix(&target), PathBuf::from);
@@ -40,8 +41,9 @@ fn main() {
 
 /// Where third-party/ffmpeg/build.sh installs the build for `target`.
 fn default_prefix(target: &str) -> PathBuf {
-    let root = Path::new(&env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
-    root.canonicalize().unwrap().join(".local_build/ffmpeg").join(target)
+    let root = Path::new(&env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..").canonicalize().unwrap();
+    let work = env::var_os("DPE_BUILD_DIR").map_or_else(|| root.join(".local_build"), PathBuf::from);
+    work.join("ffmpeg").join(target)
 }
 
 /// The structures in src/bindings.rs are those of one major version, and reading another's through them would be reading

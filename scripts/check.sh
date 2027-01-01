@@ -12,7 +12,7 @@ format() { cargo fmt --all --check; }
 lint() { cargo clippy --workspace --all-targets --quiet -- --deny warnings; }
 tests() { cargo test --workspace --quiet; }
 model() {
-    RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR=target/loom cargo test --package drive-player-engine --lib --quiet model
+    RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loom" cargo test --package drive-player-engine --lib --quiet model
 }
 docs() { python3 scripts/check_docs.py && git diff --check; }
 

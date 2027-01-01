@@ -15,7 +15,7 @@ set -euo pipefail
 
 readonly HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly ROOT="$(cd "$HERE/../.." && pwd)"
-readonly PREFIX="${FFMPEG_PREFIX:-$ROOT/.local_build/ffmpeg/$(rustc -vV | sed -n 's/^host: //p')}"
+readonly PREFIX="${FFMPEG_PREFIX:-${DPE_BUILD_DIR:-$ROOT/.local_build}/ffmpeg/$(rustc -vV | sed -n 's/^host: //p')}"
 [ -d "$PREFIX/include/libavformat" ] || { echo "no FFmpeg headers under $PREFIX: run third-party/ffmpeg/build.sh" >&2; exit 1; }
 
 functions=(
