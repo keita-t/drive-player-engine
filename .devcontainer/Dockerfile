@@ -26,3 +26,6 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile min
 # system may have built its own. It becomes a volume, which takes over its owner from the image.
 RUN mkdir ~/build
 ENV CARGO_TARGET_DIR=/home/vscode/build/target DPE_BUILD_DIR=/home/vscode/build
+
+# Private volumes for those who work with Claude Code or Codex. Their state includes credentials and personal instructions.
+RUN mkdir -m 700 ~/.claude ~/.codex ~/.agents && mkdir -m 700 ~/.agents/skills
