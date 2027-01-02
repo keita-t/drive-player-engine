@@ -148,6 +148,34 @@ Decision needed: 当てはまるファイルを DrivePlayer で実際に使う�
 Related: [seek で読む量](architecture/media.md#seek-で読む量)
 Trace: [PR #3](https://github.com/keita-t/drive-player-engine-core/pull/3)
 
+### つなげた Ogg で、長さと seek の先が誤る
+
+Ogg は、完結したファイルをそのまま後ろにつなげてよい（chained）。ネットラジオの録音などに現れる。先頭から通せば最後まで鳴るが、長さは最後の部分だけの値を
+`Length::Exact` として答え、seek は、最後の部分の中だけで位置を数えることがある。そのとき、前の部分の長さだけ位置がずれる。終わりまで再生すると、長さは直る。
+
+二つの fixture をつなげて、seek できる範囲の 15 か所で測った。
+
+| つなげ方 | 結果 |
+|---|---|
+| Opus、Vorbis の長い曲の後ろに、短い曲 | 正しい |
+| FLAC の長い曲（177,634 frame）の後ろに、短い曲 | 範囲の半分近くから先で、177,634 frame ずれる |
+| 短い曲の後ろに、長い曲 | 最後の部分へ移動すると、多くの場所で、最初の部分の長さだけずれる |
+
+ずれるのは位置と長さだけだが、確かめられる見込みがあるので、[例外を認める条件](architecture/contract.md#例外を認める条件)を満たさない。
+
+選択肢:
+
+- **seek のときに見分ける:** 着いた page の番号（serial number）を、先頭の page のものと比べる。page の場所は FFmpeg の packet から分かり、その中身は読んだばかりなので、
+  普通の Ogg の読み取りは増えない見込みである。違えば、先頭から数え直す。長さは誤ったままになる。
+- **開くときに見分ける:** 先頭と末尾の page を比べる。長さも正しく答えられるが、Ogg を開くたびに読み取りが二回増える。珍しいファイルのために普通の Ogg すべてへ負担を
+  かけることになるため、以前に見送った。
+- **例外として認める:** 今のままにする。例外の一覧に加え、ずれをテストで固定する。
+
+Status: 判断待ち（2027-01-02）
+Decision needed: 見分ける方法と、着手の優先度
+Related: [対応形式](architecture/media.md#対応形式)
+Trace: [PR #1](https://github.com/keita-t/drive-player-engine-core/pull/1)（commit `8b1fca7` の `chain.rs` に、開くときに見分ける実装例がある）
+
 ### 時刻だけが飛ぶ区間を無音として鳴らす
 
 録音の中断などを、データを置かずに時刻の飛びだけで表すファイルでは、通しの再生は空白を詰め、seek は時刻に従う。このため、空白より後ろへの seek が
@@ -286,6 +314,19 @@ AC-3 と E-AC-3 はほとんどが 48 kHz で、容れ物のない 44.1 kHz の�
 
 Status: 追跡中（2027-01-02）
 Related: [packet の大きさが一定の音声](architecture/media.md#packet-の大きさが一定の音声)
+
+### ごく短い Vorbis の末尾が欠ける
+
+音全体が一つの page に収まる、ごく短い Vorbis では、FFmpeg が末尾の 128 frame（約 3 ミリ秒）を余分に削る。音が欠けるので、
+[例外を認める条件](architecture/contract.md#例外を認める条件)を満たさない。
+
+確認事項:
+
+- [ ] FFmpeg の新しい版で直っているか
+- [ ] 直っていなければ、削られる前の packet から、残りを取り出せるか
+
+Status: 追跡中（2027-01-02）
+Related: [対応形式](architecture/media.md#対応形式)
 
 ### 作る道具がなく、実物で確かめていない形式がある
 

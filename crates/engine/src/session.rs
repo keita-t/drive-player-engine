@@ -167,7 +167,7 @@ pub struct Snapshot {
     pub position: Duration,
     /// Whether that is only about right, since playback went there by an [estimate](crate::Aim::Near). Then it runs on from that, as
     /// wrong as it was at first, and is put right when the last of the media has been prepared, if that has stated how long it
-    /// is. A host that draws the position by itself looks here again once in a while.
+    /// is. That can also take it back. A host that draws the position by itself looks here again once in a while.
     pub is_estimated: bool,
     /// Whether the position moves on from here with real time: sound of the current playing is being heard right now, and not
     /// only about to be. While it does, a host that draws it need not ask again.
