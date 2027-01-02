@@ -1054,6 +1054,53 @@ mod tests {
         assert!(read(&mut *reader, 3_000).iter().zip(&all[4_000 * channels..]).all(|(a, b)| a == b));
     }
 
+    /// Of a long media FFmpeg forgets every other place again and again, and one of them may be where an estimate led.
+    #[test]
+    fn a_stretch_is_still_found_when_its_beginning_was_forgotten() {
+        let bytes = &all_variable()[1];
+        let all = packets(bytes);
+        let duration = all[1].timestamp - all[0].timestamp;
+        let target = all[3_000].timestamp;
+        // How many places are kept decides which of them are forgotten.
+        for (most, read) in (40..72).flat_map(|most| [0, 1, 30, 300].map(|read| (most, read))) {
+            let case = format!("{most} places, {read} packets read");
+            let watched = Watched::new(bytes);
+            let begun = || {
+                let mut input = begun(&watched);
+                input.keep_few_places(most);
+                assert!(input.seek_near(target).unwrap());
+                let first = next(&mut input).unwrap();
+                assert_eq!(first.timestamp, target, "{case}");
+                (0..read).for_each(|_| drop(next(&mut input).unwrap()));
+                watched.read.lock().unwrap().clear();
+                (input, astray(&all, &first))
+            };
+            // From an entry of the table, of which there is one for every 50 packets.
+            let is_close = |number: usize| {
+                let from = watched.read.lock().unwrap().iter().map(|(start, _)| *start).min();
+                from.is_none_or(|from| from as i64 >= all[number - 60].position)
+            };
+
+            // The decoder needs some packets before the one that is heard, which may be more than there are in the stretch.
+            for later in [0, read / 2, read, -200] {
+                let (mut input, (off, number)) = begun();
+                input.resume(target + later * duration).unwrap();
+                let found = next(&mut input).unwrap();
+                assert_eq!(astray(&all, &found).0, off, "{case}, going on from {later}");
+                assert!(later < 0 || found.timestamp <= target + later * duration, "{case}, going on from {later}");
+                assert!(is_close(number), "{case}, going on from {later}");
+            }
+            for later in [0, read as usize / 2] {
+                let (mut input, (off, number)) = begun();
+                input.note_error(-off * duration);
+                input.seek(all[number + later].timestamp).unwrap();
+                let (off, found) = astray(&all, &next(&mut input).unwrap());
+                assert!(off == 0 && found <= number + later, "{case}, to {later}: {off}, {found} and not {number}");
+                assert!(is_close(number), "{case}, to {later}");
+            }
+        }
+    }
+
     #[test]
     fn a_table_that_makes_no_sense_is_none() {
         let bytes = variable(1_000, |number| number as f64 / 1_000.0);

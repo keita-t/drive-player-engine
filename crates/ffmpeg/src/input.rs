@@ -205,6 +205,9 @@ unsafe extern "C" fn seek(cursor: *mut c_void, offset: i64, whence: c_int) -> i6
 /// mix with those that are. So to FFmpeg this is a part of the media that comes long after everything else.
 #[derive(Clone, Copy)]
 struct Estimate {
+    /// Where it begins, and the timestamp that FFmpeg has for that.
+    place: i64,
+    beginning: i64,
     /// How much later that is than the time the packets are said to have.
     offset: i64,
     /// How much later the packets should be said to be, once that is known. What was said stays as it is until the next seek.
@@ -252,6 +255,13 @@ impl Input {
         // SAFETY: the context is open, and FFmpeg uses it only during the calls to it.
         unsafe { (*input.io).direct = 1 };
         Ok(input)
+    }
+
+    /// Has FFmpeg keep so many places at most. Whenever there are as many it gives up every other one.
+    #[cfg(test)]
+    pub fn keep_few_places(&mut self, most: usize) {
+        // SAFETY: the context is open, and FFmpeg only looks at this.
+        unsafe { (*self.context).max_index_size = (most * size_of::<AVIndexEntry>()) as _ };
     }
 
     /// Gives up all that was read so far.
@@ -604,9 +614,7 @@ impl Input {
         self.estimate = self.estimate.filter(|estimate| estimate.error.is_some());
         self.is_within_estimate = false;
         if let Some(estimate) = self.estimate
-            && self
-                .known_before(estimate.offset + timestamp)
-                .is_some_and(|known| known.timestamp > estimate.offset - APART / 2)
+            && estimate.offset + timestamp >= estimate.beginning
         {
             return self.go_within(estimate, timestamp);
         }
@@ -667,9 +675,10 @@ impl Input {
             return self.seek(timestamp).map(|()| false);
         };
         self.estimates += 1;
-        let estimate = Estimate { offset: self.estimates * APART, error: None };
+        let offset = self.estimates * APART;
+        let place = (place + at as u64) as i64;
+        let estimate = Estimate { place, beginning: offset + self.timestamp_of(packet), offset, error: None };
         self.estimate = Some(estimate);
-        self.add_place((place + at as u64) as i64, estimate.offset + self.timestamp_of(packet));
         self.go_within(estimate, timestamp).map(|()| true)
     }
 
@@ -695,14 +704,17 @@ impl Input {
     }
 
     fn correct_estimate(&mut self) {
-        if let Some(Estimate { offset, error: Some(error) }) = &mut self.estimate {
+        if let Some(Estimate { offset, error: Some(error), .. }) = &mut self.estimate {
             *offset -= std::mem::take(error);
         }
     }
 
     fn go_within(&mut self, estimate: Estimate, timestamp: i64) -> Result<(), MediaError> {
         self.is_within_estimate = true;
-        self.send_to(estimate.offset + timestamp)
+        // Any place before this is in another stretch. FFmpeg may have forgotten this one: whenever it knows too many it gives up
+        // every other one.
+        self.add_place(estimate.place, estimate.beginning);
+        self.send_to((estimate.offset + timestamp).max(estimate.beginning))
     }
 
     /// Reads the packets up to the one at `timestamp`, for FFmpeg to know where they are.
