@@ -9,7 +9,6 @@
 mod decoder;
 mod error;
 mod input;
-mod matroska;
 mod numbering;
 mod reader;
 mod samples;

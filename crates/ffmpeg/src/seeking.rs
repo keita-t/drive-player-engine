@@ -1,24 +1,24 @@
 //! How much a seek has to read.
 
-use drive_player_engine::{MediaError, Seeking};
+use drive_player_engine::Seeking;
 
-use crate::{
-    input::Input,
-    matroska::{has_index, is_whole},
-};
+use crate::input::Input;
+
+/// How many seconds a cluster of a Matroska file can last: the times in it are numbers of milliseconds of 16 bits. An index that
+/// has all clusters has no longer gaps.
+const LONGEST_CLUSTER: f64 = 33.0;
 
 /// What a seek in `input`, which was just opened, has to read: that follows from what FFmpeg's demuxers do.
 ///
 /// Most either have a table of all packets by now (MP4, CAF), or packets of one size (PCM). Those of formats without a
 /// container have neither, and FFmpeg says so.
-pub(crate) fn seeking(input: &mut Input) -> Result<Seeking, MediaError> {
-    let head = input.take_head();
-    Ok(match input.container().as_str() {
+pub(crate) fn seeking(input: &Input) -> Seeking {
+    match input.container().as_str() {
         _ if input.is_matroska() => {
-            let read = |place| input.bytes_at(place, is_whole);
-            match has_index(&head, input.size(), input.audio_index(), read)? {
-                true => Seeking::Direct,
-                false => Seeking::ReadThrough,
+            if is_indexed(input) {
+                Seeking::Direct
+            } else {
+                Seeking::ReadThrough
             }
         }
         // A seek table of FLAC makes no difference: FFmpeg uses it only for seeks that do not have to be exact.
@@ -26,7 +26,18 @@ pub(crate) fn seeking(input: &mut Input) -> Result<Seeking, MediaError> {
         "wav" if !matches!(input.codec().as_str(), "mp2" | "mp3" | "ac3" | "dts") => Seeking::Direct,
         _ if input.has_generic_index() => Seeking::ReadThrough,
         _ => Seeking::Direct,
-    })
+    }
+}
+
+/// Whether FFmpeg knows places all over the audio by now, so that there is one close before any other.
+fn is_indexed(input: &Input) -> bool {
+    let places = input.places();
+    let Some(first) = places.first() else { return false };
+    let Some(length) = input.seconds(*first) else { return false };
+    let end = first + length;
+    let next = places[1..].iter().chain([&end]);
+    let longest = (length / 2.0).min(LONGEST_CLUSTER);
+    places.iter().zip(next).all(|(place, next)| next - place <= longest)
 }
 
 #[cfg(test)]
@@ -42,11 +53,6 @@ mod tests {
     use ffmpeg_sys::*;
 
     use super::*;
-
-    /// The IDs of an index, of a list of what is where, and of a part of the sound.
-    const CUES: [u8; 4] = [0x1c, 0x53, 0xbb, 0x6b];
-    const SEEK_HEAD: [u8; 4] = [0x11, 0x4d, 0x9b, 0x74];
-    const CLUSTER: [u8; 4] = [0x1f, 0x43, 0xb6, 0x75];
 
     /// Bytes that keep track of which of them are read.
     struct Watched {
@@ -79,10 +85,6 @@ mod tests {
         }
     }
 
-    fn open(bytes: &[u8]) -> Input {
-        Input::open(Watched::new(bytes), bytes.len() as u64).unwrap()
-    }
-
     struct Packet {
         timestamp: i64,
         position: i64,
@@ -105,31 +107,36 @@ mod tests {
     }
 
     fn packets(bytes: &[u8]) -> Vec<Packet> {
-        let mut input = open(bytes);
+        let mut input = Input::open(Watched::new(bytes), bytes.len() as u64).unwrap();
         std::iter::from_fn(|| next(&mut input)).collect()
     }
 
     /// What is said about the media in `bytes`.
     fn stated(bytes: &[u8]) -> Seeking {
-        seeking(&mut open(bytes)).unwrap()
+        seeking(&Input::open_as_large(Watched::new(bytes), bytes.len() as u64).unwrap())
     }
 
-    /// What a seek to a place far behind turns out to do in it.
-    fn measured(bytes: &[u8]) -> Seeking {
-        let mut timestamps: Vec<_> = packets(bytes).iter().map(|packet| packet.timestamp).collect();
-        timestamps.retain(|timestamp| *timestamp != AV_NOPTS_VALUE);
-        let watched = Watched::new(bytes);
-        let mut input = Input::open_as_large(watched.clone(), bytes.len() as u64).unwrap();
-        watched.read.lock().unwrap().clear();
-        input.seek(timestamps[timestamps.len() * 7 / 10]).unwrap();
+    /// What it turns out to take at worst to get to a place in it, if up to `near` of all its bytes are few.
+    fn measured(bytes: &[u8], near: f64) -> Seeking {
+        let timestamps: Vec<_> = packets(bytes).iter().map(|packet| packet.timestamp).collect();
+        let timestamps: Vec<_> = timestamps.into_iter().filter(|timestamp| *timestamp != AV_NOPTS_VALUE).collect();
+        let (mut most, mut returns) = (0_u64, usize::MAX);
+        for percent in [35, 55, 75, 95] {
+            let watched = Watched::new(bytes);
+            let mut input = Input::open_as_large(watched.clone(), bytes.len() as u64).unwrap();
+            watched.read.lock().unwrap().clear();
+            let target = timestamps[timestamps.len() * percent / 100];
+            input.seek(target).unwrap();
+            while next(&mut input).is_some_and(|packet| packet.timestamp < target) {}
 
-        let read = watched.read.lock().unwrap();
-        let amount: u64 = read.iter().map(|(start, end)| end - start).sum();
-        // A search goes back again and again. Reading through does so once at most: from an index that did not help.
-        let far = bytes.len() as u64 / 20;
-        let returns = read.windows(2).filter(|stretches| stretches[1].0 + far < stretches[0].1).count();
+            let read = watched.read.lock().unwrap();
+            most = most.max(read.iter().map(|(start, end)| end - start).sum());
+            // A search always goes back again and again, and reading through only once in most cases.
+            let far = bytes.len() as u64 / 20;
+            returns = returns.min(read.windows(2).filter(|stretches| stretches[1].0 + far < stretches[0].1).count());
+        }
         match returns {
-            _ if amount < bytes.len() as u64 / 10 => Seeking::Direct,
+            0 | 1 if (most as f64) < near * bytes.len() as f64 => Seeking::Direct,
             0 | 1 => Seeking::ReadThrough,
             _ => Seeking::Search,
         }
@@ -137,6 +144,200 @@ mod tests {
 
     fn fixture(file: &str) -> Vec<u8> {
         fs::read(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures")).join(file)).unwrap()
+    }
+
+    #[test]
+    fn what_is_said_of_a_file_is_what_a_seek_does() {
+        let manifest = String::from_utf8(fixture("manifest.txt")).unwrap();
+        for file in manifest.lines().filter(|line| !line.starts_with('#')) {
+            let file = file.split(' ').next().unwrap();
+            let bytes = fixture(file);
+            assert_eq!(stated(&bytes), measured(&bytes, 0.9), "{file}");
+        }
+    }
+
+    /// An element of a Matroska file.
+    fn element(id: u32, content: &[u8]) -> Vec<u8> {
+        let id: Vec<u8> = id.to_be_bytes().into_iter().skip_while(|byte| *byte == 0).collect();
+        [&id[..], &(1 << 28 | content.len() as u32).to_be_bytes(), content].concat()
+    }
+
+    const SEEK_HEAD: u32 = 0x114d_9b74;
+    const INFO: u32 = 0x1549_a966;
+    const TAGS: u32 = 0x1254_c367;
+    const CUES: u32 = 0x1c53_bb6b;
+    const CLUSTER: u32 = 0x1f43_b675;
+
+    /// A list of elements and where they are.
+    fn list(entries: &[(u32, usize)]) -> Vec<u8> {
+        let entry = |(id, place): &(u32, usize)| {
+            let place = element(0x53ac, &(*place as u32).to_be_bytes());
+            // The length of the ID is usually written like this.
+            element(0x4dbb, &[&[0x53, 0xab, 0x84], &id.to_be_bytes()[..], &place].concat())
+        };
+        element(SEEK_HEAD, &entries.iter().map(entry).collect::<Vec<_>>().concat())
+    }
+
+    /// A Matroska file of five minutes, in clusters of five seconds.
+    struct Matroska {
+        /// Which of the clusters the index has.
+        indexed: fn(usize) -> bool,
+        /// How much later the index says that they are, in milliseconds.
+        late: u32,
+        /// How much there is before the description of the track, as a picture would be.
+        before: usize,
+        /// What the list at the beginning says.
+        listed: Listed,
+    }
+
+    enum Listed {
+        /// Where the index is.
+        Index,
+        /// That, and where tags are, of which there are none.
+        IndexAndMore,
+        /// Where a second list is, which says where the index is.
+        List,
+        /// Nothing. The index comes before the sound.
+        Nothing,
+    }
+
+    impl Default for Matroska {
+        fn default() -> Self {
+            Self { indexed: |_| true, late: 0, before: 0, listed: Listed::Index }
+        }
+    }
+
+    impl Matroska {
+        fn bytes(&self) -> Vec<u8> {
+            let sound: Vec<_> = packets(&fixture("bare.ac3")).into_iter().map(|packet| packet.bytes).collect();
+            // One frame for every second is enough.
+            let cluster = |number: usize| {
+                let blocks = (0..5_u16).map(|second| {
+                    let [high, low] = (second * 1_000).to_be_bytes();
+                    element(
+                        0xa3,
+                        &[&[0x81, high, low, 0x80], &sound[(number + usize::from(second)) % sound.len()][..]].concat(),
+                    )
+                });
+                let time = element(0xe7, &(number as u32 * 5_000).to_be_bytes());
+                element(CLUSTER, &[time, blocks.collect::<Vec<_>>().concat()].concat())
+            };
+            let clusters: Vec<_> = (0..60).map(cluster).collect();
+            // From where the first one is.
+            let index = |sound: usize| {
+                let point = |number: &usize| {
+                    let place = sound + clusters[..*number].iter().map(Vec::len).sum::<usize>();
+                    let place = [element(0xf7, &[1]), element(0xf1, &(place as u32).to_be_bytes())].concat();
+                    let time = element(0xb3, &(*number as u32 * 5_000 + self.late).to_be_bytes());
+                    element(0xbb, &[time, element(0xb7, &place)].concat())
+                };
+                let points = (0..clusters.len()).filter(|number| (self.indexed)(*number));
+                element(CUES, &points.map(|number| point(&number)).collect::<Vec<_>>().concat())
+            };
+
+            let length = element(0x4489, &300_000_f64.to_be_bytes());
+            let track = [element(0xd7, &[1]), element(0x83, &[2]), element(0x86, b"A_AC3")].concat();
+            let track = [track, element(0xe1, &element(0xb5, &48_000_f64.to_be_bytes()))].concat();
+            let description = [
+                element(INFO, &length),
+                element(0xec, &vec![0; self.before]),
+                element(0x1654_ae6b, &element(0xae, &track)),
+            ]
+            .concat();
+            let sound = clusters.concat();
+            // Lists have the same length whatever they say.
+            let start = list(&[(CUES, 0), (INFO, 0)]).len() + description.len();
+            let end = start + sound.len();
+            let (lists, rest) = match self.listed {
+                Listed::Index => {
+                    (list(&[(CUES, end), (INFO, start - description.len())]), [sound, index(start)].concat())
+                }
+                Listed::IndexAndMore => (list(&[(CUES, end), (TAGS, 1 << 27)]), [sound, index(start)].concat()),
+                Listed::List => {
+                    let index = index(start);
+                    let entries = [(SEEK_HEAD, end + index.len()), (CLUSTER, 0)];
+                    (list(&entries), [sound, index, list(&[(CUES, end)])].concat())
+                }
+                Listed::Nothing => {
+                    let length = index(0).len();
+                    (list(&[(CLUSTER, 0), (CLUSTER, 0)]), [index(start + length), sound].concat())
+                }
+            };
+            let header = element(0x1a45_dfa3, &element(0x4282, b"matroska"));
+            [header, element(0x1853_8067, &[lists, description, rest].concat())].concat()
+        }
+    }
+
+    /// What is said about such a file, which also has to be true. That a seek reads about a tenth of it is as intended.
+    fn said_of(matroska: Matroska) -> Seeking {
+        let bytes = matroska.bytes();
+        let stated = stated(&bytes);
+        assert_eq!(stated, measured(&bytes, 0.13));
+        stated
+    }
+
+    #[test]
+    fn an_index_helps_if_it_has_places_all_over_the_file() {
+        for (indexed, expected) in [
+            ((|_| true) as fn(usize) -> bool, Seeking::Direct),
+            // Every half minute, and every minute.
+            (|cluster| cluster % 6 == 0, Seeking::Direct),
+            (|cluster| cluster % 12 == 0, Seeking::ReadThrough),
+            (|cluster| cluster < 30, Seeking::ReadThrough),
+            (|cluster| cluster < 2, Seeking::ReadThrough),
+            (|cluster| cluster == 0 || cluster == 59, Seeking::ReadThrough),
+            (|cluster| cluster == 0, Seeking::ReadThrough),
+            (|_| false, Seeking::ReadThrough),
+        ] {
+            assert_eq!(said_of(Matroska { indexed, ..Matroska::default() }), expected);
+        }
+    }
+
+    #[test]
+    fn an_index_is_found_wherever_it_is() {
+        for listed in [Listed::List, Listed::Nothing] {
+            assert_eq!(said_of(Matroska { listed, ..Matroska::default() }), Seeking::Direct);
+        }
+        // However much else there is at the beginning.
+        assert_eq!(said_of(Matroska { before: 200_000, ..Matroska::default() }), Seeking::Direct);
+    }
+
+    #[test]
+    fn an_index_that_ffmpeg_does_not_trust_is_none() {
+        // With times of more than a day.
+        assert_eq!(said_of(Matroska { late: 100_000_000, ..Matroska::default() }), Seeking::ReadThrough);
+    }
+
+    #[test]
+    fn an_index_is_used_though_something_else_is_missing() {
+        assert_eq!(said_of(Matroska { listed: Listed::IndexAndMore, ..Matroska::default() }), Seeking::Direct);
+    }
+
+    #[test]
+    fn nothing_is_read_twice_for_the_index() {
+        let bytes = Matroska::default().bytes();
+        let index = bytes.windows(4).rposition(|id| id == CUES.to_be_bytes()).unwrap() as u64;
+        let watched = Watched::new(&bytes);
+        let mut input = Input::open(watched.clone(), bytes.len() as u64).unwrap();
+        // From the beginning to some place in the sound, in between which it turned to the index.
+        let read = std::mem::take(&mut *watched.read.lock().unwrap());
+        assert!(read.contains(&(index, bytes.len() as u64)), "{read:?}");
+        assert!(
+            read.iter()
+                .enumerate()
+                .all(|(at, one)| read[..at].iter().all(|other| one.0 >= other.1 || one.1 <= other.0))
+        );
+        // Nor is it when that is needed.
+        input.seek(200_000).unwrap();
+        next(&mut input).unwrap();
+        assert!(watched.read.lock().unwrap().iter().all(|(_, end)| *end <= index));
+    }
+
+    #[test]
+    fn an_index_that_was_cut_off_is_none() {
+        let bytes = Matroska::default().bytes();
+        let bytes = &bytes[..bytes.len() * 9 / 10];
+        assert_eq!((stated(bytes), measured(bytes, 0.13)), (Seeking::ReadThrough, Seeking::ReadThrough));
     }
 
     /// Writes `new` over every `old` in `bytes`.
@@ -148,129 +349,6 @@ mod tests {
         }
     }
 
-    /// The names of all files.
-    fn files() -> Vec<String> {
-        let manifest = String::from_utf8(fixture("manifest.txt")).unwrap();
-        let files = manifest.lines().filter(|line| !line.starts_with('#'));
-        files.map(|file| file.split(' ').next().unwrap().to_owned()).collect()
-    }
-
-    /// Where the points begin of the index a Matroska file has at its end.
-    fn points(bytes: &[u8]) -> Vec<usize> {
-        let index = bytes.windows(4).rposition(|id| id == CUES).unwrap();
-        let points =
-            (index..bytes.len() - 2).filter(|at| (bytes[*at], bytes[at + 2]) == (0xbb, 0xb3)).collect::<Vec<_>>();
-        assert!(points.len() > 2);
-        points
-    }
-
-    /// Has the list at the beginning say that the element with the ID `of` is another one, or at another place.
-    fn relist(bytes: &mut [u8], of: [u8; 4], id: [u8; 4], place: Option<u16>) {
-        let entry = bytes.windows(4).position(|bytes| bytes == of).unwrap();
-        bytes[entry..][..4].copy_from_slice(&id);
-        if let Some(place) = place {
-            // Behind the ID of the place and its length.
-            assert_eq!(bytes[entry + 4..][..3], [0x53, 0xac, 0x82]);
-            bytes[entry + 7..][..2].copy_from_slice(&place.to_be_bytes());
-        }
-    }
-
-    #[test]
-    fn what_is_said_of_a_file_is_what_a_seek_does() {
-        for file in files() {
-            let bytes = fixture(&file);
-            assert_eq!(stated(&bytes), measured(&bytes), "{file}");
-        }
-    }
-
-    #[test]
-    fn matroska_without_an_index_is_read_through() {
-        let is_indexed = |file: &String| {
-            [".mka", ".webm"].iter().any(|ending| file.ends_with(ending)) && stated(&fixture(file)) == Seeking::Direct
-        };
-        let files: Vec<_> = files().into_iter().filter(is_indexed).collect();
-        assert!(files.len() > 5);
-        for file in files {
-            let mut bytes = fixture(&file);
-            // The index is still there, but the beginning does not tell of it: it has another entry for the description instead.
-            relist(&mut bytes, CUES, [0x15, 0x49, 0xa9, 0x66], None);
-            assert_eq!((stated(&bytes), measured(&bytes)), (Seeking::ReadThrough, Seeking::ReadThrough), "{file}");
-        }
-    }
-
-    #[test]
-    fn an_index_with_a_single_place_does_not_help() {
-        for file in ["mka-ac3.mka", "mka-two.mka"] {
-            let mut bytes = fixture(file);
-            assert_eq!(stated(&bytes), Seeking::Direct, "{file}");
-            // All points but the first become padding.
-            points(&bytes)[1..].iter().for_each(|point| bytes[*point] = 0xec);
-            assert_eq!((stated(&bytes), measured(&bytes)), (Seeking::ReadThrough, Seeking::ReadThrough), "{file}");
-        }
-        let mut bytes = fixture("mka-two.mka");
-        let second = points(&bytes)[1];
-        // Or they are of the other track.
-        replace(&mut bytes[second..], &[0xf7, 0x81, 1, 0xf1], &[0xf7, 0x81, 2, 0xf1]);
-        assert_eq!((stated(&bytes), measured(&bytes)), (Seeking::ReadThrough, Seeking::ReadThrough));
-    }
-
-    #[test]
-    fn an_index_can_be_found_by_way_of_a_second_list() {
-        let original = fixture("mka-ac3.mka");
-        // Places are counted from where the content of the segment begins, which is with the first list.
-        let origin = original.windows(4).position(|id| id == SEEK_HEAD).unwrap();
-        let index = original.windows(4).rposition(|id| id == CUES).unwrap();
-        for (id, expected) in [(CUES, Seeking::Direct), (CLUSTER, Seeking::ReadThrough)] {
-            let mut bytes = original.clone();
-            relist(&mut bytes, CUES, SEEK_HEAD, Some((original.len() - origin) as u16));
-            let place = ((index - origin) as u16).to_be_bytes();
-            let entry = [&[0x53, 0xab, 0x84], &id[..], &[0x53, 0xac, 0x82], &place].concat();
-            bytes.extend([&SEEK_HEAD[..], &[0x80 | 15, 0x4d, 0xbb, 0x80 | 12], &entry].concat());
-            assert_eq!((stated(&bytes), measured(&bytes)), (expected, expected));
-        }
-    }
-
-    #[test]
-    fn an_index_is_not_used_if_something_else_is_missing() {
-        let mut bytes = fixture("mka-ac3.mka");
-        // The tags.
-        relist(&mut bytes, [0x12, 0x54, 0xc3, 0x67], [0x12, 0x54, 0xc3, 0x67], Some(0xffff));
-        assert_eq!((stated(&bytes), measured(&bytes)), (Seeking::ReadThrough, Seeking::ReadThrough));
-    }
-
-    #[test]
-    fn an_index_before_the_sound_is_used_in_any_case() {
-        let mut bytes = fixture("mka-ac3.mka");
-        // Neither is the index listed then, nor does it matter that something else is missing.
-        relist(&mut bytes, CUES, [0x12, 0x54, 0xc3, 0x67], Some(0xffff));
-        let index = bytes.windows(4).rposition(|id| id == CUES).unwrap();
-        let sound = bytes.windows(4).position(|id| id == CLUSTER).unwrap();
-        // The clusters move back by its length.
-        let length = (bytes.len() - index) as u16;
-        for point in points(&bytes) {
-            let place = (point..).find(|at| bytes[*at..].starts_with(&[0xf1, 0x82])).unwrap() + 2;
-            let moved = u16::from_be_bytes([bytes[place], bytes[place + 1]]) + length;
-            bytes[place..][..2].copy_from_slice(&moved.to_be_bytes());
-        }
-        bytes[sound..].rotate_right(length.into());
-        assert_eq!((stated(&bytes), measured(&bytes)), (Seeking::Direct, Seeking::Direct));
-    }
-
-    #[test]
-    fn an_index_with_an_absurd_time_is_not_used() {
-        let original = fixture("mka-ac3.mka");
-        let [first, second, third, ..] = points(&original)[..] else { unreachable!() };
-        // The time of the second point gets four bytes instead of one. The checksum before the first makes room for that.
-        assert_eq!((original[first - 6], original[second + 3]), (0xbf, 0x81));
-        for (time, expected) in [(300_u32, Seeking::Direct), (100_000_001, Seeking::ReadThrough)] {
-            let (before, size) = (&original[..first - 6], original[second + 1] + 3);
-            let point = [&[0xbb, size, 0xb3, 0x84], &time.to_be_bytes()[..], &original[second + 5..third]].concat();
-            let bytes = [before, &original[first..second], &point, &original[third..], &[0xec, 0x81, 0]].concat();
-            assert_eq!(bytes.len(), original.len());
-            assert_eq!((stated(&bytes), measured(&bytes)), (expected, expected));
-        }
-    }
-
     #[test]
     fn an_index_of_something_else_does_not_help() {
         for file in ["mka-two.mka", "mka-late.mka"] {
@@ -278,7 +356,7 @@ mod tests {
             assert_eq!(stated(&bytes), Seeking::Direct, "{file}");
             // As next to a video, which is all that is indexed then.
             replace(&mut bytes, &[0xf7, 0x81, 1, 0xf1], &[0xf7, 0x81, 2, 0xf1]);
-            assert_eq!((stated(&bytes), measured(&bytes)), (Seeking::ReadThrough, Seeking::ReadThrough), "{file}");
+            assert_eq!((stated(&bytes), measured(&bytes, 0.9)), (Seeking::ReadThrough, Seeking::ReadThrough), "{file}");
         }
     }
 
@@ -289,28 +367,11 @@ mod tests {
         let tracks = &mut bytes[..600];
         replace(tracks, &[0x88, 0x81, 0], &[0x88, 0x81, 1]);
         replace(&mut tracks[..400], &[0x9c, 0x81, 0], &[0x88, 0x81, 0]);
-        assert_eq!(open(&bytes).audio_index(), 1);
+        assert_eq!(Input::open(Watched::new(&bytes), bytes.len() as u64).unwrap().stream().index, 1);
         for (from, to, expected) in [(1, 2, Seeking::Direct), (2, 1, Seeking::ReadThrough)] {
             replace(&mut bytes, &[0xf7, 0x81, from, 0xf1], &[0xf7, 0x81, to, 0xf1]);
-            assert_eq!((stated(&bytes), measured(&bytes)), (expected, expected));
+            assert_eq!((stated(&bytes), measured(&bytes, 0.9)), (expected, expected));
         }
-    }
-
-    #[test]
-    fn an_index_that_was_cut_off_is_none() {
-        let bytes = fixture("mka-ac3.mka");
-        let bytes = &bytes[..bytes.len() * 9 / 10];
-        assert_eq!((stated(bytes), measured(bytes)), (Seeking::ReadThrough, Seeking::ReadThrough));
-    }
-
-    #[test]
-    fn reading_something_ends_with_it() {
-        let bytes = fixture("mka-ac3.mka");
-        let input = open(&bytes);
-        // The first element is shorter than what is read at once here, and the second one goes on to the end.
-        assert_eq!(input.bytes_at(0, is_whole).unwrap(), bytes[..64]);
-        assert_eq!(input.bytes_at(40, is_whole).unwrap(), bytes[40..]);
-        assert_eq!(input.bytes_at(bytes.len() as u64, is_whole).unwrap(), []);
     }
 
     #[test]
@@ -326,7 +387,7 @@ mod tests {
         // After the first block, which always has 34 bytes.
         let (head, rest) = bytes.split_at(4 + 4 + 34);
         let bytes = [head, &[3], &(points.len() as u32).to_be_bytes()[1..], &points, rest].concat();
-        assert_eq!((stated(&bytes), measured(&bytes)), (Seeking::Search, Seeking::Search));
+        assert_eq!((stated(&bytes), measured(&bytes, 0.9)), (Seeking::Search, Seeking::Search));
     }
 
     #[test]
@@ -343,7 +404,7 @@ mod tests {
             let [format, channels, block, bits] = [format, 2, 1, 0_u16].map(u16::to_le_bytes);
             let description = [&format[..], &channels, &rate, &byte_rate, &block, &bits].concat();
             let bytes = [b"RIFF", &all[..], b"WAVEfmt ", &[16, 0, 0, 0], &description, b"data", &size, &sound].concat();
-            assert_eq!((stated(&bytes), measured(&bytes)), (Seeking::ReadThrough, Seeking::ReadThrough), "{file}");
+            assert_eq!((stated(&bytes), measured(&bytes, 0.9)), (Seeking::ReadThrough, Seeking::ReadThrough), "{file}");
         }
     }
 }

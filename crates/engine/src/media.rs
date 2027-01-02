@@ -102,9 +102,13 @@ impl Length {
 /// So this is about how long a seek can take where the bytes come from afar, and lets a host show that it is waiting, or
 /// fetch them ahead of time. It is not about where a seek leads: that is the right frame in any case
 /// ([`AudioReader::seek`]).
+///
+/// It can be relied on for media as they are usually made. Where one is broken or so unusual that nobody can tell without
+/// reading it, the answer is [`ReadThrough`](Self::ReadThrough): then a seek takes no longer than is expected, but maybe less.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seeking {
-    /// Only what is close to the target. Where that is can be looked up or calculated.
+    /// Only what is close to the target, which is no more than about half a minute of the media before it. Where that is can
+    /// be looked up or calculated.
     Direct,
     /// Short stretches from all over the media, one after the other, until the target is found between them. Together they
     /// are a small part of a long media, but each is a read of its own.

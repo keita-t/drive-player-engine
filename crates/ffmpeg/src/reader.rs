@@ -89,7 +89,7 @@ impl FfmpegReader {
                 .into_iter()
                 .find_map(|rate| u64::try_from(rate).ok().filter(|rate| *rate > 0)),
             length: length(&input, &numbering, sample_rate),
-            seeking: seeking(&mut input)?,
+            seeking: seeking(&input),
             codec: codec.clone(),
         };
         let preroll = preroll(&codec).max(parameters.seek_preroll.into());
