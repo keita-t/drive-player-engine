@@ -150,7 +150,6 @@ impl FfmpegReader {
         let before = first - self.beginning;
         if before > 0 {
             self.numbering.begin_at(before);
-            self.after_gap = self.after_gap.map(|first| first - before);
             if let Length::Exact(length) = &mut self.info.length {
                 *length = length.saturating_sub(before as u64);
             }
@@ -180,23 +179,13 @@ impl FfmpegReader {
         // There can be gaps between them. And times that were written down from rounded ones are off by a little.
         let goes_on = |first: i64, later: i64| first == later || self.is_gap(later - first);
         let is_near = |first: i64, other: i64| (other - first).abs() < self.noticeable();
+        let fits = |first: i64, later: i64| goes_on(first, later) || is_near(first, later);
         Ok(match others[..] {
             [] => first,
-            [second, ..] if second == usual => usual,
-            [second, third] if second == third => {
-                if goes_on(first, second) {
-                    first
-                } else {
-                    second
-                }
-            }
+            [second, third] if second == third && !goes_on(first, second) => second,
             [second, ..] if second != first && is_near(usual, second) => usual,
-            _ if others.iter().any(|later| goes_on(first, *later)) => first,
-            [second, third] if goes_on(second, third) => second,
-            _ if others.iter().any(|other| is_near(first, *other)) => first,
-            [second] => second,
-            [second, third] if is_near(second, third) => second,
-            _ => usual,
+            _ if others.iter().any(|later| fits(first, *later)) => first,
+            [second, ..] => second,
         })
     }
 }

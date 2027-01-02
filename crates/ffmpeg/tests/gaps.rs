@@ -373,11 +373,22 @@ fn what_was_before_the_beginning_is_no_gap() {
             assert!(length.abs_diff(sound.len() as u64 / 2) <= 44, "{case}: {length}");
         }
         for wrong in [2, 3, 4] {
-            let more = |number: usize| if number == wrong { 20_000 } else { 0 };
-            for (bytes, case) in both(&saying(&|number| 100_000 + more(number) + [31, 0, 44, 13][number % 4]), file) {
+            // That the first page is too early could also be a gap behind it.
+            let more = |number: usize| match wrong {
+                _ if number != wrong => 50_000,
+                2 => 70_000,
+                _ => 30_000,
+            };
+            for (bytes, case) in both(&saying(&|number| 50_000 + more(number) + [31, 0, 44, 13][number % 4]), file) {
                 let Length::Exact(length) = reader(&bytes).info().length else { panic!("{case}") };
                 assert!(length.abs_diff(sound.len() as u64 / 2) <= 44, "{case}, with page {wrong} wrong: {length}");
             }
+        }
+        // Or both, if the first page is not right.
+        let late = |number| if number == 2 { 190_000 } else { 100_000 + if number > 3 { 50_000 } else { 0 } };
+        for (bytes, case) in both(&saying(&late), file) {
+            let heard = heard(&bytes, &format!("a gap and a wrong first page in {case}"));
+            assert_eq!(heard.len(), sound.len() + 2 * 50_000, "{case}, with a gap and a wrong first page");
         }
         // If each of them says something else nobody knows, and then all of it is heard.
         for (bytes, case) in both(&saying(&|number| 1_000 * number as u64), file) {
