@@ -228,6 +228,9 @@ pub(crate) struct Input {
     /// How that packet begins, and how long it is.
     first: [u8; 4],
     duration: i64,
+    /// Places all over the audio of a Matroska file, once there are any: those that the file lists, or if it does not, those of what
+    /// was read when that was all of it. FFmpeg has them as well, and whenever it knows too many it gives up every other one.
+    index: Vec<AVIndexEntry>,
     /// Tells where the packets are, if that can be calculated.
     steady: Option<Steady>,
     /// Tells about where they are, if it cannot.
@@ -294,6 +297,7 @@ impl Input {
                 beginning: None,
                 first: [0; 4],
                 duration: 0,
+                index: Vec::new(),
                 steady: None,
                 contents: None,
                 estimate: None,
@@ -330,8 +334,10 @@ impl Input {
                 return Err(failure);
             }
             input.select_audio()?;
+            input.find_index();
             if input.is_matroska() && !input.is_indexed() {
                 input.borrow_places();
+                input.find_index();
             }
             Ok(input)
         }
@@ -406,11 +412,22 @@ impl Input {
         })
     }
 
-    /// Whether FFmpeg knows places all over the audio by now, so that there is one close before any other.
+    /// Whether places all over the audio are known, so that there is one close before any other.
     pub fn is_indexed(&self) -> bool {
+        !self.index.is_empty()
+    }
+
+    /// Takes note of the places that FFmpeg knows by now, if it is a Matroska file and they are all over the audio.
+    fn find_index(&mut self) {
+        if self.is_matroska() && !self.is_indexed() {
+            self.index = Some(self.places(self.stream)).filter(|places| self.are_all_over(places)).unwrap_or_default();
+        }
+    }
+
+    fn are_all_over(&self, places: &[AVIndexEntry]) -> bool {
         let unit = self.stream().time_base;
         let seconds = |place: &AVIndexEntry| place.timestamp as f64 * f64::from(unit.num) / f64::from(unit.den);
-        let places: Vec<_> = self.places(self.stream).iter().map(seconds).collect();
+        let places: Vec<_> = places.iter().map(seconds).collect();
         let Some(first) = places.first() else { return false };
         // Nothing in the media is longer than all of it.
         let Some(length) = self.seconds(*first).or(self.seconds_of_all()) else { return false };
@@ -437,6 +454,16 @@ impl Input {
         unsafe {
             av_add_index_entry(*self.format().streams.add(self.stream), place, timestamp, 0, 0, AVINDEX_KEYFRAME)
         };
+    }
+
+    /// Has FFmpeg know the last place of the index at or before `timestamp`, and the one after that. Without the latter it would read
+    /// on until it has found another one.
+    fn recall_index(&mut self, timestamp: i64) {
+        let after = self.index.partition_point(|place| place.timestamp <= timestamp);
+        let places = self.index[after.saturating_sub(1)..].iter().take(2);
+        for (place, timestamp) in places.map(|place| (place.pos, place.timestamp)).collect::<Vec<_>>() {
+            self.add_place(place, timestamp);
+        }
     }
 
     /// Has the places in other streams stand for places in the audio. What is played at the same time is close together in a file,
@@ -641,7 +668,10 @@ impl Input {
         if is_before_the_first || is_the_first || self.is_chained {
             // SAFETY: the cursor lives as long as `self`, and FFmpeg uses it only during the calls to it.
             let (bytes, size) = unsafe { ((*self.cursor).bytes.clone(), (*self.cursor).size) };
-            *self = Self::open(bytes, size)?;
+            let mut again = Self::open(bytes, size)?;
+            // It is the same file, of which more may be known by now than when it was opened.
+            again.index = std::mem::take(&mut self.index);
+            *self = again;
             return Ok(());
         }
         if self.container() == "ogg" {
@@ -653,7 +683,10 @@ impl Input {
         if let Some(steady) = self.steady.take() {
             self.steady = steady.point_out(self, timestamp)?;
         }
+        self.recall_index(timestamp);
         self.send_to(timestamp)?;
+        // Of some files FFmpeg reads the index only for the first seek.
+        self.find_index();
         if self.estimates > 0 {
             // FFmpeg reads on from the last place it knows to find another one. But now that was where an estimate led.
             self.read_up_to(timestamp)?;
