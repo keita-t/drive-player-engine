@@ -2,10 +2,13 @@
 
 mod common;
 
-use std::{fs, io, sync::Arc};
+use std::{
+    fs, io,
+    sync::{Arc, Mutex},
+};
 
-use common::{Accuracy, BrokenOff, cleanness, fixtures, largest_difference, open, read_all};
-use drive_player_engine::{Length, MediaError, PcmBlock, Seeking, Speaker};
+use common::{Accuracy, BrokenOff, change_pages, cleanness, fixtures, largest_difference, open, read_all};
+use drive_player_engine::{AudioReader, ByteSource, Length, MediaError, PcmBlock, Seeking, Speaker};
 
 /// A little more than half a step of 16 and of 8 bits.
 const HALF_A_STEP_OF_16_BITS: f32 = 0.55 / 32_768.0;
@@ -215,6 +218,233 @@ fn a_seek_goes_to_the_right_frame_after_a_shorter_block() {
     }
     assert_eq!(reader.seek(end + 1).unwrap(), end);
     assert!(!reader.read(&mut PcmBlock::default()).unwrap());
+}
+
+/// An Ogg file as another one, whose stream has this number.
+fn with_stream(bytes: &[u8], number: u32) -> Vec<u8> {
+    change_pages(bytes.to_vec(), |_, page| page[14..18].copy_from_slice(&number.to_le_bytes()))
+}
+
+fn file(file: &str) -> Vec<u8> {
+    fs::read(common::directory().join(file)).unwrap()
+}
+
+fn from_bytes(bytes: &[u8]) -> Result<Box<dyn AudioReader>, MediaError> {
+    open(Arc::new(BrokenOff { bytes: bytes.to_vec(), readable: bytes.len() as u64 }))
+}
+
+/// These files behind each other, as one whose parts have different numbers.
+fn chain(files: &[Vec<u8>]) -> Vec<u8> {
+    files.iter().enumerate().flat_map(|(part, bytes)| with_stream(bytes, 100 + part as u32)).collect()
+}
+
+/// Complete Ogg files behind each other are one file as well. Each has timestamps of its own, and may be encoded in another way.
+#[test]
+fn a_chain_of_recordings_is_one_media() {
+    // As loud again.
+    let louder = change_pages(file("opus-b.opus"), |number, page| {
+        if number == 0 {
+            let gain = page.windows(8).position(|bytes| bytes == b"OpusHead").unwrap() + 16;
+            page[gain..][..2].copy_from_slice(&(6 * 256_i16).to_le_bytes());
+        }
+    });
+    assert!(read_all(&mut *from_bytes(&louder).unwrap()).unwrap().iter().any(|sample| *sample > 0.9));
+    for files in [
+        vec![file("ogg-flac-long.oga"), file("ogg-flac-a.oga")],
+        vec![file("ogg-flac-b.oga"), file("ogg-flac-long.oga"), file("ogg-flac-a.oga")],
+        vec![file("ogg-flac-a.oga"), file("ogg-flac-s24.oga"), file("ogg-flac-b.oga")],
+        vec![file("vorbis-a.ogg"), file("vorbis-low.ogg"), file("vorbis-long.ogg")],
+        vec![file("vorbis-long.ogg"), file("vorbis-low.ogg")],
+        vec![file("opus-long.opus"), file("opus-a.opus")],
+        vec![file("opus-a.opus"), louder, file("opus-long.opus")],
+        vec![file("vorbis-a.ogg"), file("ogg-flac-a.oga")],
+    ] {
+        let alone: Vec<_> = files.iter().map(|file| read_all(&mut *from_bytes(file).unwrap()).unwrap()).collect();
+        let (seam, alone) = (alone[0].len() / 2, alone.concat());
+        let end = alone.len() / 2;
+        let bytes = chain(&files);
+        let mut reader = from_bytes(&bytes).unwrap();
+        let case = format!("{} files, {} frames", files.len(), end);
+        assert_eq!(reader.info().length, Length::Unknown, "{case}: nobody has added them up");
+        assert_eq!(reader.info().seeking, Seeking::ReadThrough { estimate: None }, "{case}");
+        assert!(read_all(&mut *reader).unwrap() == alone, "{case}: each is as it would be alone");
+        assert!(!reader.read(&mut PcmBlock::default()).unwrap(), "{case}: it is still over");
+
+        // With all of it known, and with nothing.
+        let (near, all_over) = ([seam - 1, seam, seam + 1, seam + 5_000, 0], (1..6).map(|part| end * part / 6));
+        for target in near.into_iter().chain(all_over).chain([end - 1, end, end + 1, end + 1_000_000]) {
+            for reader in [&mut reader, &mut from_bytes(&bytes).unwrap()] {
+                assert_eq!(reader.seek(target as u64).unwrap() as usize, target.min(end), "{case}");
+                let rest = read_all(&mut **reader).unwrap();
+                let expected = &alone[2 * target.min(end)..];
+                assert_eq!(rest.len(), expected.len(), "{case}, from {target}");
+                assert!(largest_difference(&rest, expected) < 1e-5, "{case}, from {target}");
+            }
+        }
+    }
+}
+
+/// Where a recording has less sound than it says, the next one follows all the same.
+#[test]
+fn a_recording_can_be_shorter_than_it_says() {
+    const MISSING: usize = 3_000;
+    let (first, last) = (file("ogg-flac-b.oga"), file("ogg-flac-long.oga"));
+    let short = change_pages(file("ogg-flac-a.oga"), |_, page| {
+        let time: &mut [u8; 8] = (&mut page[6..14]).try_into().unwrap();
+        if u64::from_le_bytes(*time) == 30_011 {
+            *time = (30_011 + MISSING as u64).to_le_bytes();
+        }
+    });
+    let bytes = chain(&[first, short, last]);
+    let mut reader = from_bytes(&bytes).unwrap();
+    let all = read_all(&mut *reader).unwrap();
+    let (seam, end) = (22_222 + 30_011, all.len() / 2);
+    assert_eq!(end, seam + 177_634);
+    // The numbers are those that the frames had when they were played.
+    for target in [end - 1_000, seam - 1, seam, seam + MISSING, 100, 22_222, end] {
+        assert_eq!(reader.seek(target as u64).unwrap() as usize, target);
+        assert!(read_all(&mut *reader).unwrap() == all[2 * target..], "from {target}");
+    }
+    // Before anybody knows that something is missing, the next recording is where that would be.
+    for target in [seam + 1, seam + MISSING - 1] {
+        let mut reader = from_bytes(&bytes).unwrap();
+        assert_eq!(reader.seek(target as u64).unwrap() as usize, target);
+        assert!(read_all(&mut *reader).unwrap() == all[2 * target..], "from {target}, which is not there");
+    }
+}
+
+/// The sound of a film has pictures beside it, which are no recording of their own.
+#[test]
+fn streams_side_by_side_are_no_chain() {
+    let split = |bytes: &[u8]| {
+        let (mut begin, mut rest) = (Vec::new(), Vec::new());
+        change_pages(bytes.to_vec(), |number, page| {
+            if number == 0 { &mut begin } else { &mut rest }.extend_from_slice(page)
+        });
+        (begin, rest)
+    };
+    let (first, second) = (split(&file("ogg-flac-a.oga")), split(&with_stream(&file("vorbis-b.ogg"), 5)));
+    let mut reader = from_bytes(&[first.0, second.0, first.1, second.1].concat()).unwrap();
+    assert_eq!(reader.info().length, Length::Exact(30_011));
+    assert!(read_all(&mut *reader).unwrap() == read_all(&mut *from_bytes(&file("ogg-flac-a.oga")).unwrap()).unwrap());
+    // Nor is one that does not begin with a page, as where there is a tag of another format in front.
+    let tagged = [&b"ID3\x03\0\0\0\0\0\x40"[..], &[0; 64], &file("ogg-flac-a.oga")].concat();
+    assert_eq!(from_bytes(&tagged).unwrap().info().length, Length::Exact(30_011));
+}
+
+/// As where a recorder was stopped when the next title had just begun.
+#[test]
+fn a_recording_without_sound_is_passed_over() {
+    let header = |file: &[u8]| {
+        let mut end = 0;
+        change_pages(file.to_vec(), |number, page| end += if number < 2 { page.len() } else { 0 });
+        file[..end].to_vec()
+    };
+    let (first, last) = (file("vorbis-a.ogg"), file("vorbis-b.ogg"));
+    let sound = |bytes: &[u8]| read_all(&mut *from_bytes(bytes).unwrap()).unwrap();
+    for (files, alone) in [
+        (vec![first.clone(), header(&last)], sound(&first)),
+        (vec![first.clone(), header(&first), last.clone()], [sound(&first), sound(&last)].concat()),
+    ] {
+        let mut reader = from_bytes(&chain(&files)).unwrap();
+        assert!(read_all(&mut *reader).unwrap() == alone);
+        let end = alone.len() as u64 / 2;
+        for target in [end + 5, end, 1_000] {
+            assert_eq!(reader.seek(target).unwrap(), target.min(end));
+            assert_eq!(reader.info().seeking, Seeking::Search, "everything was looked at");
+            assert_eq!(read_all(&mut *reader).unwrap().len() as u64 / 2, end - target.min(end));
+        }
+    }
+}
+
+#[test]
+fn a_recording_that_does_not_fit_is_a_failure() {
+    let mut reader = from_bytes(&chain(&[file("vorbis-a.ogg"), file("opus-a.opus")])).unwrap();
+    assert!(matches!(read_all(&mut *reader), Err(MediaError::Unsupported(_))), "its rate is another one");
+    // And bytes that do not come are no end.
+    let bytes = chain(&[file("vorbis-a.ogg"), file("vorbis-long.ogg")]);
+    let readable = file("vorbis-a.ogg").len() as u64 + 10_000;
+    let outcome = open(Arc::new(BrokenOff { bytes, readable })).and_then(|mut reader| read_all(&mut *reader));
+    assert!(matches!(outcome, Err(MediaError::Io(_))));
+}
+
+/// A file of Opus with this behind the tags, where anything can be, even another file.
+fn with_tag(bytes: &[u8], inside: &[u8]) -> Vec<u8> {
+    let mut pages = Vec::new();
+    change_pages(bytes.to_vec(), |_, page| pages.push(page.to_vec()));
+    let tags = [&pages[1][27 + usize::from(pages[1][26])..], inside].concat();
+    let (full, rest) = (tags.len() / 255, tags.len() % 255);
+    let header = [&pages[1][..26], &[full as u8 + 1], &vec![255; full], &[rest as u8]].concat();
+    change_pages([&pages[0], &[header, tags].concat(), &pages[2..].concat()].map(|part| &part[..]).concat(), |_, _| ())
+}
+
+#[test]
+fn a_file_inside_of_a_tag_makes_no_chain() {
+    let (bytes, other) = (file("opus-a.opus"), with_stream(&file("opus-b.opus"), 7));
+    for inside in [&other[..], &other[..100], &[&b"OggS"[..], &[0; 23]].concat()] {
+        let mut reader = from_bytes(&with_tag(&bytes, inside)).unwrap();
+        let (info, alone) = (reader.info(), from_bytes(&bytes).unwrap().info().clone());
+        assert_eq!((info.length, info.seeking), (alone.length, Seeking::Search));
+        assert!(read_all(&mut *reader).unwrap() == read_all(&mut *from_bytes(&bytes).unwrap()).unwrap());
+    }
+}
+
+/// Nor does it hide where a recording ends, not even if its stream has the number of another recording.
+#[test]
+fn a_file_inside_of_a_tag_is_not_taken_for_a_recording() {
+    let (first, last) = (file("opus-a.opus"), file("opus-long.opus"));
+    let alone = [&first, &last].map(|file| read_all(&mut *from_bytes(file).unwrap()).unwrap()).concat();
+    // Those of the recordings are 100 and 101.
+    for number in [100, 101, 7] {
+        let inside = with_stream(&file("opus-b.opus"), number);
+        // Somewhere it is in the way of whoever looks for the end.
+        for before in (0..48_000).step_by(2_000) {
+            let tagged = with_tag(&last, &[&vec![0; before][..], &inside].concat());
+            let heard = from_bytes(&chain(&[first.clone(), tagged])).and_then(|mut reader| read_all(&mut *reader));
+            assert!(heard.unwrap() == alone, "{number}, {before} bytes into the tag");
+        }
+    }
+}
+
+/// Bytes that keep count of how many of them are read.
+struct Counted(Vec<u8>, Mutex<usize>);
+
+impl ByteSource for Counted {
+    fn open(&self) -> io::Result<u64> {
+        Ok(self.0.len() as u64)
+    }
+
+    fn read_at(&self, position: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = buffer.len().min(self.0.len() - position as usize);
+        buffer[..count].copy_from_slice(&self.0[position as usize..][..count]);
+        *self.1.lock().unwrap() += count;
+        Ok(count)
+    }
+}
+
+/// How many recordings there are nobody knows before all of them were found. Each takes some reads, which are most of it if they
+/// are short.
+#[test]
+fn no_more_is_read_to_get_far_in_a_chain_than_it_says() {
+    for (file, count) in [(file("opus-long.opus"), 60), (file("opus-a.opus"), 200), (file("ogg-flac-long.oga"), 30)] {
+        let bytes = chain(&vec![file; count]);
+        let (size, source) = (bytes.len(), Arc::new(Counted(bytes, Mutex::default())));
+        let mut reader = open(source.clone()).unwrap();
+        assert_eq!(reader.info().seeking, Seeking::ReadThrough { estimate: None });
+        let read = || std::mem::take(&mut *source.1.lock().unwrap());
+        read();
+        let end = reader.seek(u64::MAX / 4).unwrap();
+        let most = read();
+        assert!(most < size * 11 / 10, "{most} of {size} bytes");
+        // Now they are all known.
+        assert_eq!(reader.info().seeking, Seeking::Search);
+        for target in [end / 3, end * 9 / 10] {
+            assert_eq!(reader.seek(target).unwrap(), target);
+            assert!(reader.read(&mut PcmBlock::default()).unwrap());
+            let most = read();
+            assert!(most < size / 4, "{most} of {size} bytes, with all of them known");
+        }
+    }
 }
 
 /// Where timestamps say nothing, the frames before a target are counted from the beginning.

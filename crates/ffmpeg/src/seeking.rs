@@ -1234,6 +1234,19 @@ mod tests {
         assert_eq!(seeking_after(&hidden, 48_000 * 200), (READ_THROUGH, Seeking::Direct));
     }
 
+    /// Whether an Ogg file holds several recordings is seen from what FFmpeg reads in any case, however little comes at once.
+    #[test]
+    fn nothing_more_is_read_to_recognize_a_chain() {
+        let bytes = fixture("ogg-flac-long.oga");
+        // What it is without looking for that.
+        for (most, expected) in [(1_000, 107_307), (4_096, 110_363), (20_000, 125_307), (usize::MAX, 130_843)] {
+            let watched = Arc::new(Watched { bytes: bytes.clone(), most, read: Mutex::default() });
+            Input::open(watched.clone(), bytes.len() as u64).unwrap();
+            let read: u64 = watched.read.lock().unwrap().iter().map(|(start, end)| end - start).sum();
+            assert_eq!(read, expected, "if no more than {most} come at once");
+        }
+    }
+
     #[test]
     fn a_seek_table_of_flac_is_not_used() {
         let bytes = fixture("flac-a.flac");

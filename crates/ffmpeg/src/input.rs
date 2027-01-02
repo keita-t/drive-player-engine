@@ -17,6 +17,7 @@ use crate::{
     contents::{Contents, ENOUGH_FOR_A_PACKET, LONGEST_TAG, find_packet},
     error::{check, message},
     matroska,
+    ogg::{self, Page},
     steady::Steady,
 };
 
@@ -221,6 +222,8 @@ pub(crate) struct Input {
     /// Owned; FFmpeg has a copy of this pointer.
     cursor: *mut Cursor,
     stream: usize,
+    /// Whether it is an Ogg file with several recordings.
+    is_chained: bool,
     /// The timestamp of the stream's first packet, once it was read.
     beginning: Option<i64>,
     /// How that packet begins, and how long it is.
@@ -291,6 +294,7 @@ impl Input {
                 io,
                 cursor,
                 stream: 0,
+                is_chained: false,
                 beginning: None,
                 first: [0; 4],
                 duration: 0,
@@ -318,6 +322,9 @@ impl Input {
                 // rounds off.
                 (*input.context).flags |= AVFMT_FLAG_NOFILLIN;
             }
+            if input.container() == "ogg" {
+                input.is_chained = input.ends_with_another_recording()?;
+            }
             let described = avformat_find_stream_info(input.context, ptr::null_mut());
             check(described).map_err(|code| input.failure_or(|| MediaError::Corrupt(message(code))))?;
             // A file that was cut off in transit is no smaller file.
@@ -332,6 +339,22 @@ impl Input {
             }
             Ok(input)
         }
+    }
+
+    /// Whether an Ogg file ends with another recording than it begins with. All streams of a recording begin before anything else of it.
+    /// So another one at the end belongs to another recording.
+    ///
+    /// FFmpeg has just read both ends. What is looked at here is among that, so that nothing more is read.
+    fn ends_with_another_recording(&mut self) -> Result<bool, MediaError> {
+        let (mut streams, mut at, size) = (Vec::new(), 0, self.size());
+        while let header = self.look_at(at..size.min(at + ogg::LARGEST_HEADER))?
+            && let Some(page) = Page::parse(&header, at).filter(|page| page.begins_stream)
+        {
+            streams.push(page.stream);
+            at = page.end.min(size);
+        }
+        let end = self.look_at(size.saturating_sub(ogg::LARGEST_PAGE)..size)?;
+        Ok(!streams.is_empty() && ogg::last_page(&end).is_some_and(|last| !streams.contains(&last.stream)))
     }
 
     /// Chooses the stream to play and has the demuxer leave out all others.
@@ -374,6 +397,11 @@ impl Input {
 
     pub fn is_matroska(&self) -> bool {
         self.container().starts_with("matroska")
+    }
+
+    /// Whether it is an Ogg file with several recordings, one after the other. Only the first one is what this says it is.
+    pub fn is_chained(&self) -> bool {
+        self.is_chained
     }
 
     /// The name of the audio's codec.

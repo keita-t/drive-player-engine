@@ -11,6 +11,7 @@ use drive_player_engine::{
 use ffmpeg_sys::*;
 
 use crate::{
+    chain::Chain,
     decoder::Decoder,
     input::Input,
     numbering::{Beginning, Numbering, Run},
@@ -30,11 +31,15 @@ impl MediaOpener for FfmpegOpener {
         static QUIET: Once = Once::new();
         // SAFETY: sets one number, which the linked FFmpeg shares with no one.
         QUIET.call_once(|| unsafe { av_log_set_level(AV_LOG_QUIET) });
-        Ok(Box::new(FfmpegReader::open(bytes, size)?))
+        let input = Input::open(bytes.clone(), size)?;
+        if input.is_chained() {
+            return Ok(Box::new(Chain::open(bytes, size)?));
+        }
+        Ok(Box::new(FfmpegReader::new(input)?))
     }
 }
 
-struct FfmpegReader {
+pub(crate) struct FfmpegReader {
     input: Input,
     decoder: Decoder,
     info: MediaInfo,
@@ -57,8 +62,7 @@ struct FfmpegReader {
 }
 
 impl FfmpegReader {
-    fn open(bytes: Arc<dyn ByteSource>, size: u64) -> Result<Self, MediaError> {
-        let mut input = Input::open(bytes, size)?;
+    pub fn new(mut input: Input) -> Result<Self, MediaError> {
         let mut decoder = Decoder::new(&input)?;
 
         // What a container says about its audio is not always what comes out of the decoder: HE-AAC often states half the
