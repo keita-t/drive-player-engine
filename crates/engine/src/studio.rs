@@ -22,12 +22,15 @@ use std::{
 use crate::{
     clock::HeardClock,
     engine::Config,
-    media::{AudioReader, ByteOrigin, ByteSource, Item, Length, MediaError, MediaInfo, PcmBlock, Seeking, Speaker},
+    media::{
+        Aim, AudioReader, ByteOrigin, ByteSource, Item, Landing, Length, MediaError, MediaInfo, PcmBlock, Seeking,
+        Speaker,
+    },
     output::{OutputAlarm, OutputError, SoundSource, StreamSpec, Volume},
-    recorder::{Cue, Director, FIRST_MOMENTS, Orders, Recorder, Step, Voice, Written},
+    recorder::{Cue, Director, FIRST_MOMENTS, Landed, Orders, Recorder, Step, Voice, Written},
     session::{DeviceStep, Event, NotCurrent, Open, Phase, PlayingId, Session, Snapshot},
     tape::tape,
-    time::duration_to_frames,
+    time::{duration_to_frames, frames_to_duration},
 };
 
 /// Low, since every frame is looked at.
@@ -66,7 +69,15 @@ pub(crate) struct TestMedia {
     pub stuck_at: Option<u64>,
     /// The first time it is to go somewhere else it fails, and stays where it is.
     pub stumbles: bool,
+    /// Where something is can only be estimated, unless it was read already or is within the first [`CLOSE`] frames, and it is
+    /// this many frames further on than that.
+    pub misled: Option<i64>,
+    /// Every seek reads everything, and nobody knows before the first one.
+    pub is_mistaken: bool,
 }
+
+/// So much is read at once at the beginning of a media.
+pub(crate) const CLOSE: u64 = 800;
 
 impl TestMedia {
     pub fn new(number: u64, frames: u64) -> Self {
@@ -79,6 +90,8 @@ impl TestMedia {
             stated: None,
             stuck_at: None,
             stumbles: false,
+            misled: None,
+            is_mistaken: false,
         }
     }
 
@@ -167,6 +180,11 @@ pub(crate) struct TestReader {
     awaited: Awaited,
     info: MediaInfo,
     at: u64,
+    /// How many frames from the first one on it knows the places of.
+    read: u64,
+    /// Whether it is where an estimate led, and whether it has come to the end from there, so that it knows better now.
+    is_estimated: bool,
+    is_settled: bool,
     /// It failed. Until it is told where to go nobody knows where it is.
     lost: bool,
 }
@@ -184,9 +202,16 @@ impl TestReader {
             bits_per_sample: None,
             bit_rate: None,
             length: media.stated.unwrap_or(Length::Exact(media.frames)),
-            seeking: Seeking::Direct,
+            seeking: match media.misled {
+                None => Seeking::Direct,
+                Some(frames) => {
+                    let estimate = Some(frames_to_duration(frames.unsigned_abs(), media.rate));
+                    Seeking::ReadThrough { estimate }
+                }
+            },
         };
-        Self { media, bytes, playing, awaited, info, at: 0, lost: false }
+        let (read, is_estimated, is_settled) = (CLOSE, false, false);
+        Self { media, bytes, playing, awaited, info, at: 0, read, is_estimated, is_settled, lost: false }
     }
 }
 
@@ -202,8 +227,30 @@ impl AudioReader for TestReader {
         }
         self.awaited.lock().unwrap().retain(|(_, bytes)| !Arc::ptr_eq(bytes, &self.bytes));
         self.at = frame.min(self.media.frames);
+        if self.media.is_mistaken {
+            self.info.seeking = Seeking::ReadThrough { estimate: None };
+        }
+        self.is_estimated = false;
         self.lost = false;
         Ok(self.at)
+    }
+
+    fn seek_near(&mut self, frame: u64) -> Result<Landing, MediaError> {
+        let misled = self.media.misled.filter(|_| !self.is_settled && (self.is_estimated || frame > self.read));
+        // Nothing leads to before the first frame.
+        let Some((misled, led)) = misled.and_then(|misled| Some((misled, frame.checked_add_signed(misled)?))) else {
+            return Ok(Landing { frame: self.seek(frame)?, is_estimated: false });
+        };
+        let at = self.seek(led)?;
+        self.is_estimated = true;
+        Ok(Landing { frame: at.saturating_add_signed(-misled), is_estimated: true })
+    }
+
+    fn resume(&mut self, frame: u64) -> Result<u64, MediaError> {
+        let Some(misled) = self.media.misled.filter(|_| self.is_estimated) else { return self.seek(frame) };
+        let at = self.seek(frame.saturating_add_signed(misled))?;
+        self.is_estimated = true;
+        Ok(at.saturating_add_signed(-misled))
     }
 
     fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
@@ -216,6 +263,7 @@ impl AudioReader for TestReader {
         let stuck = self.media.stuck_at.filter(|stuck| *stuck > self.at).unwrap_or(u64::MAX);
         let end = (self.at + BLOCK).min(self.media.frames).min(broken).min(stuck);
         if self.at >= end {
+            self.is_settled |= self.is_estimated && matches!(self.info.length, Length::Exact(_));
             self.lost = false;
             return Ok(false);
         }
@@ -225,6 +273,9 @@ impl AudioReader for TestReader {
         }
         block.samples.clear();
         block.samples.extend((self.at..end).map(|frame| (self.media.number * PER_MEDIA + frame) as f32 * UNIT));
+        if self.at <= self.read && !self.is_estimated {
+            self.read = self.read.max(end);
+        }
         self.at = end;
         self.lost = false;
         Ok(true)
@@ -270,6 +321,10 @@ impl Desk {
 }
 
 impl Director for Desk {
+    fn landed(&self, landed: Landed) {
+        self.session(|session, now| session.landed(&landed, now));
+    }
+
     fn written(&self, written: Written) -> Cue {
         self.session(|session, now| session.written(written, now))
     }
@@ -381,7 +436,11 @@ impl Studio {
     }
 
     pub fn seek(&mut self, playing: PlayingId, position: Duration) -> Result<(), NotCurrent> {
-        self.session(|session, now| session.seek(playing, position, now))
+        self.session(|session, now| session.seek(playing, position, Aim::Exact, now))
+    }
+
+    pub fn seek_near(&mut self, playing: PlayingId, position: Duration) -> Result<(), NotCurrent> {
+        self.session(|session, now| session.seek(playing, position, Aim::Near, now))
     }
 
     pub fn play(&mut self) {
@@ -668,5 +727,6 @@ fn open(request: &Open, awaited: Awaited) -> Result<Voice, MediaError> {
     if media.unopenable {
         return Err(MediaError::Unsupported("as asked for".into()));
     }
-    Voice::new(request.id, Box::new(TestReader::new(media, bytes, request.id, awaited)), request.item.start)
+    let Item { start, aim, .. } = request.item;
+    Voice::new(request.id, Box::new(TestReader::new(media, bytes, request.id, awaited)), start, aim)
 }

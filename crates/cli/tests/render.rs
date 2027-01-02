@@ -153,7 +153,8 @@ fn info_tells_what_a_seek_has_to_read() {
     for (file, expected) in [
         ("wav-a.wav", "  a seek goes directly to the target"),
         ("flac-a.flac", "  a seek searches for the target"),
-        ("mp3-vbr-a.mp3", "  a seek reads everything up to the target"),
+        ("bare.aac", "  a seek reads everything up to the target"),
+        ("mp3-vbr-a.mp3", "  a seek reads everything up to the target, or goes directly to within 0.2 s of it"),
     ] {
         let output = dpe(&["info", file]);
         assert!(output.status.success(), "{output:?}");

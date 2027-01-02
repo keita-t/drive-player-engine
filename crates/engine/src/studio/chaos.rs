@@ -35,6 +35,17 @@ impl Known {
         }
         self.media.frames.min(self.media.broken_at.unwrap_or(u64::MAX))
     }
+
+    /// The frame that an estimate leads to when it is to be this one.
+    fn misled(&self, frame: u64) -> u64 {
+        frame.checked_add_signed(self.media.misled.unwrap_or(0)).unwrap_or(frame).min(self.media.frames)
+    }
+
+    /// What the position is said to be at a frame.
+    fn shown(&self, frame: u64, is_estimated: bool) -> u64 {
+        let misled = self.media.misled.filter(|_| is_estimated).unwrap_or(0);
+        if is_estimated { frame.saturating_add_signed(-misled).min(self.media.frames) } else { frame }
+    }
 }
 
 /// **Someone who listens.** Whatever there is of an item is heard, in its order and to its end, before the next one begins,
@@ -43,6 +54,8 @@ impl Known {
 struct Listener {
     /// What has to come next: this frame of this playing, or something new.
     next: Option<(Known, u64)>,
+    /// Or this frame of it, which an estimate may have led to.
+    or: Option<u64>,
     /// How much was listened to.
     listened: usize,
 }
@@ -51,12 +64,15 @@ impl Listener {
     fn listen(&mut self, heard: &[Heard], known: &[Known], about: &str) {
         for heard in &heard[mem::replace(&mut self.listened, heard.len())..] {
             let Heard::Frame(media, frame) = *heard else { continue };
+            let or = self.or.take();
             let playing = match self.next {
-                Some((playing, next)) if playing.media.number == media && next == frame => playing,
+                Some((playing, next)) if playing.media.number == media && (next == frame || or == Some(frame)) => {
+                    playing
+                }
                 next => {
                     if let Some((before, next)) = next {
                         assert!(
-                            next >= before.end(),
+                            next >= before.end() || or.is_some_and(|or| or >= before.end()),
                             "{about}: frame {next} of {before:?} is missing before {heard:?}"
                         );
                     }
@@ -129,7 +145,9 @@ impl Watcher {
             self.still = 0;
         }
         if let Some(last) = last {
+            // When an estimate is put right the position jumps.
             let is_unbroken = studio.early == self.early
+                && last.is_estimated == now.is_estimated
                 && studio.is_undisturbed()
                 && !studio.heard[studio.heard.len() - PERIOD_FRAMES..].contains(&Heard::Silence);
             if last.advancing && now.advancing && is_unbroken {
@@ -191,10 +209,23 @@ fn run(seed: u64, rates: &[u32]) {
         if dice.roll(6) == 0 {
             media.stuck_at = Some(dice.roll(frames + 1));
         }
+        if media.stated.is_none() && dice.roll(3) == 0 {
+            let most = frames as i64 / 4;
+            media.misled = Some([0, 1, -1, 400, -400, most, -most][dice.roll(7) as usize].clamp(-most, most));
+        }
         // What a length that is not the real one makes of a start is another matter.
         let start = if media.stated.is_none() && dice.roll(6) == 0 { dice.roll(frames + 100) } else { 0 };
-        let item = media.item().starting_at(Duration::from_secs(start) / media.rate);
-        (item, media, if start < frames { start } else { 0 })
+        let (item, at) = (media.item(), Duration::from_secs(start) / media.rate);
+        let is_near = dice.roll(2) == 0;
+        let item = if is_near { item.starting_near(at) } else { item.starting_at(at) };
+        let begins = if start >= frames {
+            0
+        } else if is_near && media.misled.is_some() && start > CLOSE {
+            start.checked_add_signed(media.misled.unwrap()).unwrap_or(start).min(frames)
+        } else {
+            start
+        };
+        (item, media, begins)
     };
 
     let (first, media, start) = item(&mut dice);
@@ -237,7 +268,13 @@ fn run(seed: u64, rates: &[u32]) {
                 if let Some(playing) = playing {
                     let length = studio.snapshot().duration.unwrap_or_default().as_millis() as u64;
                     let to = Duration::from_millis(dice.roll(length + 100));
-                    studio.seek(playing, to).unwrap();
+                    let is_near = dice.roll(2) == 0;
+                    if !is_near {
+                        studio.seek(playing, to).unwrap();
+                        assert!(!studio.snapshot().is_estimated, "seed {seed}");
+                    } else {
+                        studio.seek_near(playing, to).unwrap();
+                    }
                     let snapshot = studio.snapshot();
                     let expected = snapshot.duration.map_or(to, |length| to.min(length));
                     assert!(snapshot.playing != Some(playing) || snapshot.position == expected, "seed {seed}");
@@ -248,6 +285,7 @@ fn run(seed: u64, rates: &[u32]) {
                         frame = frame.min(stated);
                     }
                     listener.next = Some((current, frame));
+                    listener.or = is_near.then(|| current.misled(frame));
                 }
             }
             8 => studio.pause(),
@@ -270,7 +308,15 @@ fn run(seed: u64, rates: &[u32]) {
                     let current = known.iter().find(|known| Some(known.id) == after.playing);
                     let opened = current.filter(|_| after.info.is_some());
                     if opened.is_some() || after.playing != before.playing {
-                        listener.next = opened.map(|opened| (*opened, duration_to_frames(after.position, RATE)));
+                        let counted = studio.desk.session.borrow().counted_position();
+                        (listener.next, listener.or) = (None, None);
+                        if let Some((opened, (position, is_estimated, is_there))) = opened.zip(counted) {
+                            let frame = duration_to_frames(position, RATE);
+                            let misled = opened.misled(frame);
+                            // Once the reader has gone somewhere, it goes on from there and nowhere else.
+                            listener.next = Some((*opened, if is_estimated && is_there { misled } else { frame }));
+                            listener.or = (is_estimated && !is_there).then_some(misled);
+                        }
                     }
                     if dice.roll(2) == 0 && studio.desk.session.borrow().needs_output() {
                         studio.open_output();
@@ -321,7 +367,8 @@ fn run(seed: u64, rates: &[u32]) {
     }
     listener.listen(&studio.heard, &known, &format!("seed {seed} at the end"));
     if let Some((playing, next)) = listener.next {
-        assert!(next >= playing.end(), "seed {seed}: frame {next} of {playing:?} was never heard");
+        let is_over = next >= playing.end() || listener.or.is_some_and(|or| or >= playing.end());
+        assert!(is_over, "seed {seed}: frame {next} of {playing:?} was never heard");
     }
 }
 
@@ -363,9 +410,10 @@ fn check_position(studio: &mut Studio, known: &[Known], revoked: &[PlayingId], s
         assert!(known.iter().any(is_last), "seed {seed} at {time:?}: media {media} is heard, and not {playing:?}");
         // Before it is open nobody knows whether it reaches as far as the start it was given.
         if snapshot.info.is_some() {
-            assert_eq!(position, current.start, "seed {seed} at {time:?}: {playing:?} has not begun");
+            let start = current.shown(current.start, snapshot.is_estimated);
+            assert_eq!(position, start, "seed {seed} at {time:?}: {playing:?} has not begun");
         }
         return;
     }
-    assert_eq!(position, frame + 1, "seed {seed} at {time:?}");
+    assert_eq!(position, current.shown(frame + 1, snapshot.is_estimated), "seed {seed} at {time:?}");
 }

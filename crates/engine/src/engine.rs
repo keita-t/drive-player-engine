@@ -26,9 +26,9 @@ use std::{
 
 use crate::{
     clock::HeardClock,
-    media::{Item, MediaError, MediaOpener},
+    media::{Aim, Item, MediaError, MediaOpener},
     output::{AudioOutput, AudioStream, OutputAlarm, OutputError, SoundSource, Volume},
-    recorder::{Cue, Director, Order, Orders, Recorder, Step, Voice, Written},
+    recorder::{Cue, Director, Landed, Order, Orders, Recorder, Step, Voice, Written},
     session::{DeviceStep, Event, NotCurrent, Open, PlayingId, Session, Snapshot},
     tape::tape,
     time::duration_to_frames,
@@ -179,7 +179,16 @@ impl Engine {
     /// That is exact in all media that are made as usual. In exceptional ones it can be off without anyone knowing, as only reading
     /// everything up to there would tell ([`AudioReader::seek`](crate::AudioReader::seek)).
     pub fn seek(&self, playing: PlayingId, position: Duration) -> Result<(), NotCurrent> {
-        self.shared.with_session(|session, now| session.seek(playing, position, now))
+        self.shared.with_session(|session, now| session.seek(playing, position, Aim::Exact, now))
+    }
+
+    /// As [`seek`](Self::seek), but need only lead to about `position` if the exact place could only be found by reading everything
+    /// before it. How far off it can be, and whether there are such places at all, the media [tells](crate::Seeking).
+    ///
+    /// [`Snapshot::is_estimated`] says whether the position is only about right now. It is until something exact is sought, or
+    /// the end comes in sight and shows how far off it was.
+    pub fn seek_near(&self, playing: PlayingId, position: Duration) -> Result<(), NotCurrent> {
+        self.shared.with_session(|session, now| session.seek(playing, position, Aim::Near, now))
     }
 
     /// Lets go of everything there is to play.
@@ -266,6 +275,10 @@ impl Shared {
 }
 
 impl Director for Shared {
+    fn landed(&self, landed: Landed) {
+        self.with_session(|session, now| session.landed(&landed, now));
+    }
+
     fn written(&self, written: Written) -> Cue {
         self.with_session(|session, now| session.written(written, now))
     }
@@ -314,7 +327,7 @@ fn open(media: &dyn MediaOpener, open: &Open) -> Result<Voice, MediaError> {
         return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
     }
     let size = bytes.open()?;
-    Voice::new(open.id, media.open(bytes, size)?, open.item.start)
+    Voice::new(open.id, media.open(bytes, size)?, open.item.start, open.item.aim)
 }
 
 /// An open stream of the output.

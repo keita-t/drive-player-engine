@@ -12,7 +12,7 @@ use std::{iter, ops::Range, slice};
 use drive_player_engine::MediaError;
 use ffmpeg_sys::*;
 
-use crate::input::Input;
+use crate::{contents::LONGEST_TAG, input::Input};
 
 /// How much of the beginning is looked at. That is a second or more of most media.
 const OPENING: u64 = 32 * 1024;
@@ -22,9 +22,6 @@ const FEW: u64 = 4;
 
 /// By how many packets what a media states can be fewer than it has: an encoder's delay and padding are not counted.
 const UNCOUNTED: u64 = 4;
-
-/// The largest packet of an MP3 file, one of which can hold a tag right before the first one with sound.
-const LONGEST_TAG: u64 = 1_441;
 
 /// The longest beginning of a packet that is compared.
 const LONGEST_MASK: usize = 5;

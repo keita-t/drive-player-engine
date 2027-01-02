@@ -844,3 +844,348 @@ fn a_full_tape_is_enough_to_begin_with_whatever_was_asked_for() {
     let snapshot = studio.snapshot();
     assert_eq!(snapshot.phase, Phase::Ready, "{:?} are ready to be heard", snapshot.buffered);
 }
+
+/// The recorder is this far ahead of what is heard at most.
+const AHEAD: Duration = Duration::from_secs(9);
+
+/// Of this one it can only be estimated where something is, and what is there comes `misled` frames later in the media.
+fn misleading(number: u64, misled: i64) -> TestMedia {
+    TestMedia { misled: Some(misled), ..TestMedia::new(number, 20 * SECOND) }
+}
+
+#[test]
+fn an_estimated_position_runs_on_until_the_end_puts_it_right() {
+    for misled in [700, -700] {
+        let mut studio = Studio::new();
+        let first = studio.load(misleading(1, misled).item(), true);
+        studio.set_next(first, TestMedia::new(2, SECOND).item()).unwrap();
+        studio.pass_time(ms(500));
+        assert!(!studio.snapshot().is_estimated);
+        assert!(studio.snapshot().buffered < AHEAD);
+        studio.seek_near(first, ms(10_000)).unwrap();
+        let snapshot = studio.snapshot();
+        assert_eq!((snapshot.position, snapshot.is_estimated), (ms(10_000), true));
+
+        let real = (10 * SECOND).saturating_add_signed(misled);
+        let (mut was_estimated, mut was_put_right) = (false, false);
+        while studio.snapshot().playing == Some(first) {
+            studio.pass();
+            let snapshot = studio.snapshot();
+            assert!(snapshot.playing != Some(first) || snapshot.buffered <= ms(20_000));
+            let (Some(Heard::Frame(1, frame)), Some(playing)) = (studio.heard.last().copied(), snapshot.playing) else {
+                continue;
+            };
+            if playing == first && frame >= real {
+                let off = if snapshot.is_estimated { misled } else { 0 };
+                assert_eq!(snapshot.position, frames_to_duration((frame + 1).saturating_add_signed(-off), RATE));
+                was_estimated |= snapshot.is_estimated;
+                was_put_right |= !snapshot.is_estimated;
+                assert_eq!(snapshot.duration, Some(ms(20_000)));
+            }
+        }
+        assert!(was_estimated && was_put_right);
+        studio.pass_until(phase(Phase::Ended));
+        let from = beginnings(studio.sound());
+        assert_eq!(from, [(1, 0), (1, real), (2, 0)], "what follows does so without a gap");
+        let last = studio.heard.iter().rposition(|heard| matches!(heard, Heard::Frame(1, _))).unwrap();
+        assert_eq!(studio.heard[last..=last + 1], [Heard::Frame(1, 20 * SECOND - 1), Heard::Frame(2, 0)]);
+    }
+}
+
+#[test]
+fn a_position_is_not_estimated_if_it_does_not_have_to_be() {
+    let mut studio = Studio::new();
+    let playing = studio.load(misleading(1, 700).item(), true);
+    studio.pass_time(ms(3_000));
+    // This was read already. Nobody knows before the recorder has gone there.
+    studio.seek_near(playing, ms(1_000)).unwrap();
+    assert!(studio.snapshot().is_estimated);
+    studio.pass_time(ms(100));
+    assert!(!studio.snapshot().is_estimated);
+    assert_eq!(beginnings(&studio.heard), [(1, 0), (1, SECOND)]);
+    // The head of a media is where it is, and another media has what it takes to find everything.
+    studio.seek_near(playing, ms(0)).unwrap();
+    assert!(!studio.snapshot().is_estimated);
+    let playing = studio.load(TestMedia::new(2, 20 * SECOND).item(), true);
+    studio.pass_time(ms(100));
+    studio.seek_near(playing, ms(10_000)).unwrap();
+    assert!(!studio.snapshot().is_estimated);
+}
+
+#[test]
+fn an_exact_seek_is_exact_whatever_was_estimated_before() {
+    for pause in [ms(0), ms(200)] {
+        let mut studio = Studio::new();
+        let playing = studio.load(misleading(1, 700).item(), true);
+        studio.pass_time(ms(300));
+        studio.pause();
+        let before = studio.heard.len();
+        studio.seek_near(playing, ms(10_000)).unwrap();
+        studio.pass_time(pause);
+        // To the same place, as far as anyone can tell.
+        studio.seek(playing, ms(10_000)).unwrap();
+        assert!(!studio.snapshot().is_estimated);
+        studio.play();
+        studio.pass_time(ms(300));
+        assert_eq!(beginnings(&studio.heard[before..]), [(1, 10 * SECOND)]);
+        assert!(!studio.snapshot().is_estimated);
+    }
+}
+
+#[test]
+fn an_exact_seek_to_where_the_estimate_led_still_goes_there() {
+    let mut studio = Studio::new();
+    studio.stalled = true;
+    let playing = studio.load(misleading(1, 700).item().starting_near(ms(10_000)), true);
+    studio.pass_time(ms(100));
+    // It was opened at the estimate, and nothing of it was read yet.
+    studio.seek(playing, ms(10_000)).unwrap();
+    studio.stalled = false;
+    studio.pass_time(ms(300));
+    assert_eq!(beginnings(&studio.heard), [(1, 10 * SECOND)]);
+}
+
+#[test]
+fn a_new_output_goes_on_with_the_same_sound_after_an_estimate() {
+    let mut studio = Studio::new();
+    let playing = studio.load(misleading(1, 700).item(), true);
+    studio.pass_time(ms(300));
+    studio.seek_near(playing, ms(10_000)).unwrap();
+    // While it is estimated, and when that has been put right.
+    for at in [ms(10_500), ms(19_000)] {
+        studio.pass_until(|studio| studio.snapshot().position >= at);
+        let is_estimated = studio.snapshot().is_estimated;
+        assert_eq!(is_estimated, at == ms(10_500));
+        let next = studio.heard.iter().rev().find_map(|heard| match heard {
+            Heard::Frame(1, frame) => Some(frame + 1),
+            _ => None,
+        });
+        let before = studio.heard.len();
+        studio.unplug();
+        studio.pass_time(ms(300));
+        assert_eq!(beginnings(&studio.heard[before..]), [(1, next.unwrap())]);
+        assert_eq!(studio.snapshot().is_estimated, is_estimated);
+    }
+}
+
+#[test]
+fn an_item_can_begin_at_an_estimate() {
+    let mut studio = Studio::new();
+    let first = studio.load(misleading(1, 700).item().starting_near(ms(18_000)), true);
+    assert!(studio.snapshot().is_estimated);
+    studio.set_next(first, misleading(2, -700).item().starting_near(ms(18_000))).unwrap();
+    studio.pass_until(|studio| studio.snapshot().playing != Some(first));
+    studio.pass_until(phase(Phase::Ended));
+    assert_eq!(beginnings(studio.sound()), [(1, 18 * SECOND + 700), (2, 18 * SECOND - 700)]);
+    assert_eq!((studio.snapshot().position, studio.snapshot().is_estimated), (ms(20_000), false));
+}
+
+#[test]
+fn an_estimate_that_leads_past_the_end_ends_there() {
+    for is_start in [false, true] {
+        let mut studio = Studio::new();
+        let item = misleading(1, 700).item();
+        let first = if is_start {
+            studio.load(item.starting_near(ms(19_950)), true)
+        } else {
+            let first = studio.load(item, true);
+            studio.pass_time(ms(300));
+            studio.seek_near(first, ms(19_950)).unwrap();
+            first
+        };
+        studio.set_next(first, TestMedia::new(2, SECOND).item()).unwrap();
+        studio.pass_until(phase(Phase::Ended));
+        assert_eq!(beginnings(studio.sound()).last(), Some(&(2, 0)));
+        assert!(studio.time() < ms(3_000), "nothing of the rest is played");
+        assert!(!studio.heard.iter().any(|heard| matches!(heard, Heard::Frame(1, frame) if *frame > SECOND)));
+    }
+}
+
+#[test]
+fn a_target_that_was_given_before_the_media_was_open_can_be_estimated() {
+    let mut studio = Studio::new();
+    studio.opening_stalled = true;
+    studio.stalled = true;
+    let playing = studio.load(misleading(1, 700).item(), true);
+    studio.seek_near(playing, ms(10_000)).unwrap();
+    assert!(studio.snapshot().is_estimated);
+    studio.opening_stalled = false;
+    studio.pass_time(ms(100));
+    // It is open, and nobody has gone there yet.
+    assert!(studio.snapshot().info.is_some() && studio.snapshot().is_estimated);
+    studio.stalled = false;
+    studio.pass_time(ms(500));
+    assert!(studio.snapshot().is_estimated);
+    assert_eq!(beginnings(&studio.heard), [(1, 10 * SECOND + 700)]);
+}
+
+#[test]
+fn an_item_that_begins_close_to_its_head_does_so_exactly() {
+    let mut studio = Studio::new();
+    studio.stalled = true;
+    studio.load(misleading(1, 700).item().starting_near(ms(50)), true);
+    assert!(studio.snapshot().is_estimated, "nobody knows yet");
+    studio.pass_time(ms(100));
+    assert!(studio.snapshot().info.is_some() && !studio.snapshot().is_estimated);
+    studio.stalled = false;
+    studio.pass_time(ms(100));
+    assert_eq!(beginnings(&studio.heard), [(1, SECOND / 20)]);
+}
+
+#[test]
+fn what_follows_still_begins_at_an_estimate_when_it_is_opened_again() {
+    let mut studio = Studio::new();
+    let first = studio.load(TestMedia::new(1, 4 * SECOND).item(), true);
+    studio.set_next(first, misleading(2, -700).item().starting_near(ms(18_000))).unwrap();
+    studio.pass_time(ms(500));
+    // It is on the tape already, and has to give way.
+    studio.seek(first, ms(3_000)).unwrap();
+    studio.pass_until(phase(Phase::Ended));
+    assert_eq!(beginnings(studio.sound()), [(1, 0), (1, 3 * SECOND), (2, 18 * SECOND - 700)]);
+}
+
+#[test]
+fn a_position_stays_estimated_when_the_playing_fails() {
+    let mut studio = Studio::new();
+    let playing = studio.load(TestMedia { broken_at: Some(12 * SECOND), ..misleading(1, 700) }.item(), true);
+    studio.pass_time(ms(300));
+    studio.seek_near(playing, ms(10_000)).unwrap();
+    studio.pass_until(phase(Phase::Failed));
+    let snapshot = studio.snapshot();
+    assert_eq!((snapshot.position, snapshot.is_estimated), (frames_to_duration(12 * SECOND - 700, RATE), true));
+}
+
+#[test]
+fn without_a_stated_length_nobody_learns_how_wrong_an_estimate_was() {
+    let mut studio = Studio::new();
+    let stated = Some(Length::Estimated(20 * SECOND));
+    let playing = studio.load(TestMedia { stated, ..misleading(1, 700) }.item(), true);
+    studio.pass_time(ms(300));
+    studio.seek_near(playing, ms(10_000)).unwrap();
+    studio.pass_until(phase(Phase::Ended));
+    let snapshot = studio.snapshot();
+    assert_eq!((snapshot.position, snapshot.is_estimated), (frames_to_duration(20 * SECOND - 700, RATE), true));
+    assert_eq!(snapshot.duration, Some(ms(20_000)), "it is not taken for the length");
+}
+
+#[test]
+fn where_an_earlier_seek_has_led_does_not_matter_any_more() {
+    let mut studio = Studio::new();
+    let playing = studio.load(misleading(1, 700).item(), true);
+    studio.pass_time(ms(300));
+    studio.stalled = true;
+    studio.seek_near(playing, ms(10_000)).unwrap();
+    studio.record_steps(0);
+    studio.seek(playing, ms(12_000)).unwrap();
+    // The recorder gets there when it is not wanted any more.
+    studio.finish_record_steps(1);
+    assert!(!studio.snapshot().is_estimated);
+}
+
+#[test]
+fn what_a_seek_shows_about_the_media_is_told_from_then_on() {
+    let seeking = |studio: &mut Studio| studio.snapshot().info.unwrap().seeking;
+    let shown = Seeking::ReadThrough { estimate: None };
+    let mistaken = || TestMedia { is_mistaken: true, ..TestMedia::new(1, 20 * SECOND) };
+    let mut studio = Studio::new();
+    let first = studio.load(mistaken().item(), true);
+    studio.pass_time(ms(300));
+    assert_eq!(seeking(&mut studio), Seeking::Direct);
+    studio.stalled = true;
+    studio.seek(first, ms(10_000)).unwrap();
+    studio.record_steps(0);
+    // Even if it is wanted somewhere else when the recorder gets there.
+    studio.seek(first, ms(12_000)).unwrap();
+    assert_eq!(seeking(&mut studio), Seeking::Direct);
+    studio.finish_record_steps(1);
+    assert_eq!(seeking(&mut studio), shown);
+    studio.stalled = false;
+    studio.pass_time(ms(300));
+    let info = studio.snapshot().info.unwrap();
+    assert_eq!((info.seeking, info.sample_rate, info.length), (shown, RATE, Length::Exact(20 * SECOND)));
+
+    // One that has to go somewhere to begin shows it at once.
+    studio.load(mistaken().item().starting_at(ms(5_000)), true);
+    studio.pass_time(ms(300));
+    assert_eq!(seeking(&mut studio), shown);
+}
+
+#[test]
+fn a_new_output_goes_on_even_where_an_estimate_is_past_the_stated_end() {
+    let mut studio = Studio::with(ms(40), Config { buffer: ms(500), ..Config::default() });
+    let media = TestMedia { misled: Some(-15 * SECOND as i64), ..TestMedia::new(1, 60 * SECOND) };
+    let playing = studio.load(media.item(), true);
+    studio.pass_time(ms(300));
+    studio.seek_near(playing, ms(58_000)).unwrap();
+    // It is said to be at 58 s, and is at 43 s. Here it is at 46 s.
+    studio.pass_until(|studio| studio.heard.last() == Some(&Heard::Frame(1, 46 * SECOND - 1)));
+    assert_eq!(studio.snapshot().position, ms(60_000), "a media is not longer than it says");
+    let before = studio.heard.len();
+    studio.unplug();
+    studio.pass_time(ms(300));
+    assert_eq!(beginnings(&studio.heard[before..]), [(1, 46 * SECOND)]);
+}
+
+#[test]
+fn a_new_output_goes_on_to_the_end_after_an_estimate_was_put_right() {
+    let mut studio = Studio::new();
+    // Counted from the estimate it ends at 19.9 s.
+    let playing = studio.load(misleading(1, SECOND as i64 / 10).item(), true);
+    studio.pass_time(ms(300));
+    studio.seek_near(playing, ms(18_000)).unwrap();
+    let last = 19 * SECOND + SECOND * 9 / 10;
+    studio.pass_until(|studio| studio.heard.last() == Some(&Heard::Frame(1, last - 1)));
+    assert_eq!((studio.snapshot().position, studio.snapshot().is_estimated), (ms(19_900), false));
+    let before = studio.heard.len();
+    studio.unplug();
+    studio.pass_until(phase(Phase::Ended));
+    assert_eq!(beginnings(&studio.heard[before..]), [(1, last)]);
+    assert!(studio.heard.contains(&Heard::Frame(1, 20 * SECOND - 1)), "nothing of the end is missing");
+    assert_eq!(studio.snapshot().duration, Some(ms(20_000)));
+}
+
+#[test]
+fn a_seek_to_where_it_is_already_shows_that_it_is_exact() {
+    for start in [ms(12_000), ms(0)] {
+        let mut studio = Studio::new();
+        studio.stalled = true;
+        let playing = studio.load(misleading(1, 700).item().starting_at(start), true);
+        studio.pass_time(ms(100));
+        // It is open there, and nothing has to be sought.
+        studio.seek_near(playing, start).unwrap();
+        studio.stalled = false;
+        studio.pass_time(ms(300));
+        assert_eq!(beginnings(&studio.heard), [(1, duration_to_frames(start, RATE))]);
+        assert!(!studio.snapshot().is_estimated);
+    }
+}
+
+#[test]
+fn a_near_seek_from_an_estimate_that_was_put_right_knows_better() {
+    let mut studio = Studio::new();
+    let playing = studio.load(misleading(1, 700).item(), true);
+    studio.pass_time(ms(300));
+    studio.seek_near(playing, ms(18_000)).unwrap();
+    studio.pass_time(ms(500));
+    assert!(!studio.snapshot().is_estimated, "the end was prepared already");
+    studio.seek_near(playing, ms(15_000)).unwrap();
+    studio.pass_time(ms(300));
+    assert_eq!(beginnings(&studio.heard).last(), Some(&(1, 15 * SECOND)));
+    assert!(!studio.snapshot().is_estimated);
+}
+
+#[test]
+fn what_is_known_about_an_estimate_is_still_shown_without_an_output() {
+    let mut studio = Studio::new();
+    let playing = studio.load(misleading(1, 700).item(), true);
+    studio.pass_time(ms(300));
+    studio.seek_near(playing, ms(18_000)).unwrap();
+    studio.pass_time(ms(500));
+    let before = studio.snapshot();
+    assert!(!before.is_estimated);
+    studio.no_output = true;
+    studio.unplug();
+    studio.pass_until(phase(Phase::Failed));
+    let after = studio.snapshot();
+    assert_eq!((after.position, after.is_estimated), (before.position, false));
+}

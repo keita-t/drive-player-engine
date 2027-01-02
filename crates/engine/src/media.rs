@@ -32,6 +32,20 @@ pub trait ByteOrigin: Send + Sync {
     fn source(&self) -> Arc<dyn ByteSource>;
 }
 
+/// How close to its target a seek has to lead.
+///
+/// It makes a difference only for a media that has nothing to look the target up in ([`Seeking::ReadThrough`]), and there only if it
+/// can at least be estimated where that is. Any other seek is exact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Aim {
+    /// To the very frame, whatever has to be read for that.
+    #[default]
+    Exact,
+    /// To about the target, if everything before it would have to be read otherwise. The sound is the media's as ever. What is only
+    /// about right is which moment of it that is said to be ([`Snapshot::is_estimated`](crate::Snapshot::is_estimated)).
+    Near,
+}
+
 /// One thing to play, and where to begin.
 #[derive(Clone)]
 pub struct Item {
@@ -39,23 +53,30 @@ pub struct Item {
     pub origin: Arc<dyn ByteOrigin>,
     /// The position its first sound is taken from. One that lies past the end starts it from its head.
     pub start: Duration,
+    /// How close to that it has to begin.
+    pub aim: Aim,
 }
 
 impl Item {
     /// The item whose bytes come from `origin`, from its head.
     pub fn new(origin: impl ByteOrigin + 'static) -> Self {
-        Self { origin: Arc::new(origin), start: Duration::ZERO }
+        Self { origin: Arc::new(origin), start: Duration::ZERO, aim: Aim::Exact }
     }
 
     /// The same item, from `start` on.
     pub fn starting_at(self, start: Duration) -> Self {
-        Self { start, ..self }
+        Self { start, aim: Aim::Exact, ..self }
+    }
+
+    /// The same item, from about `start` on, if the exact place could only be found by reading everything before it.
+    pub fn starting_near(self, start: Duration) -> Self {
+        Self { start, aim: Aim::Near, ..self }
     }
 }
 
 impl fmt::Debug for Item {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Item").field("start", &self.start).finish_non_exhaustive()
+        f.debug_struct("Item").field("start", &self.start).field("aim", &self.aim).finish_non_exhaustive()
     }
 }
 
@@ -101,7 +122,7 @@ impl Length {
 ///
 /// So this is about how long a seek can take where the bytes come from afar, and lets a host show that it is waiting, or
 /// fetch them ahead of time. It is not about where a seek leads: that is the right frame in all media that are made as usual,
-/// whatever the answer is ([`AudioReader::seek`]).
+/// whatever the answer is ([`AudioReader::seek`]), unless a host asks for less ([`Aim::Near`]).
 ///
 /// It can be relied on for media as they are usually made. Where one is broken or so unusual that nobody can tell without
 /// reading it, the answer is [`ReadThrough`](Self::ReadThrough): then a seek takes no longer than is expected, but maybe less.
@@ -113,12 +134,19 @@ pub enum Seeking {
     /// Short stretches from all over the media, one after the other, until the target is found between them. Together they
     /// are a small part of a long media, but each is a read of its own.
     Search,
-    /// Everything up to the target. What was read once does not have to be read again: after that, a seek is direct.
+    /// Everything up to the target. What was read once does not have to be read again: after that, a seek is direct. Only what was
+    /// read hours before may count as not read.
     ///
-    /// Nothing in such a media tells where a moment is, and the engine does not guess. So where the bytes come from afar, a host is
-    /// advised not to offer seeks to what was not read yet, or to show that they take long. They are not refused: how long is too
-    /// long only the host can tell, and a file that is at hand is read in no time.
-    ReadThrough,
+    /// Nothing in such a media tells exactly where a moment is. Where the bytes are at hand that hardly matters, as they are read in
+    /// no time. Where they come from afar, what a host is advised to do depends on whether it can be estimated.
+    ReadThrough {
+        /// By how much the position can be wrong at most after a seek that need only lead [near](Aim::Near) its target. Such a seek
+        /// reads little, and a host can tell by this whether that is good enough for what it does.
+        ///
+        /// `None` if there is nothing to estimate from, and every seek is exact and reads everything. Then a host is advised not
+        /// to offer seeks to what was not read yet, or to show that they take long. They are not refused.
+        estimate: Option<Duration>,
+    },
 }
 
 /// What a media turned out to be once it was opened.
@@ -140,6 +168,9 @@ pub struct MediaInfo {
     pub length: Length,
     /// What a seek has to read. This is a property of the one media, and not of its format: some files of a format have an
     /// index, and others have none.
+    ///
+    /// It is what the opening has shown. Should a seek show that it is otherwise, this changes
+    /// ([`Snapshot::info`](crate::Snapshot::info)).
     pub seeking: Seeking,
 }
 
@@ -148,6 +179,15 @@ pub struct MediaInfo {
 pub struct PcmBlock {
     /// The samples, frame by frame.
     pub samples: Vec<f32>,
+}
+
+/// Where an [`AudioReader`] has gone to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Landing {
+    /// The number of the next frame, or of the frames there are if the media ends before the target.
+    pub frame: u64,
+    /// Whether that number is only about right.
+    pub is_estimated: bool,
 }
 
 /// **The audio of one opened media, as one run of frames.**
@@ -159,7 +199,7 @@ pub struct PcmBlock {
 /// What to make of a damaged media is the reader's own affair. It gives what it can read, one frame after the other, and
 /// does not have to account for what is missing.
 pub trait AudioReader: Send {
-    /// What the media is.
+    /// What the media is, for all that is known by now. Of this only [`seeking`](MediaInfo::seeking) may change after a seek.
     fn info(&self) -> &MediaInfo;
 
     /// Makes the next block begin exactly at `frame`, and returns that. If the media ends before it there is no next block,
@@ -172,6 +212,24 @@ pub trait AudioReader: Send {
     /// The frames are to be the same as if everything before had been decoded: whatever a decoder needs to settle
     /// happens here and is not heard.
     fn seek(&mut self, frame: u64) -> Result<u64, MediaError>;
+
+    /// As [`seek`](Self::seek), but if that had to read everything before `frame`, it may lead to some other frame close to it, and
+    /// say that it is `frame`.
+    ///
+    /// Frames are counted on from there, as if it were right, until something is sought again. What a reader learns in the meantime
+    /// about how far off that is, it may use for the next seek, and not before.
+    fn seek_near(&mut self, frame: u64) -> Result<Landing, MediaError> {
+        Ok(Landing { frame: self.seek(frame)?, is_estimated: false })
+    }
+
+    /// Goes back to a frame that was read since the last seek, or to the next one, by the number it had then. Returns that, or the
+    /// number of frames up to the end if that comes before it.
+    ///
+    /// This is how playback goes on when the output has to begin anew, with nothing skipped or heard twice. A reader whose numbers
+    /// can be estimates has to tell it from a seek: to that the same number may mean another frame by now.
+    fn resume(&mut self, frame: u64) -> Result<u64, MediaError> {
+        self.seek(frame)
+    }
 
     /// Replaces `block` by the next frames, one or more of them, and says so with `true`; `false` at the end.
     fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError>;

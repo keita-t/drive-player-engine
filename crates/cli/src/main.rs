@@ -178,9 +178,13 @@ fn describe(path: &str) -> Result<(), Box<dyn Error>> {
     println!("  {} in {}, {} Hz, {} channels", info.codec, info.container, info.sample_rate, info.speakers.len());
     println!("  {frames} frames, {:.3} s{exactness}", frames as f64 / f64::from(info.sample_rate));
     let seeking = match info.seeking {
-        Seeking::Direct => "goes directly to the target",
-        Seeking::Search => "searches for the target",
-        Seeking::ReadThrough => "reads everything up to the target",
+        Seeking::Direct => "goes directly to the target".to_owned(),
+        Seeking::Search => "searches for the target".to_owned(),
+        Seeking::ReadThrough { estimate: None } => "reads everything up to the target".to_owned(),
+        Seeking::ReadThrough { estimate: Some(error) } => {
+            let tenths = (error.as_secs_f64() * 10.0).ceil();
+            format!("reads everything up to the target, or goes directly to within {:.1} s of it", tenths / 10.0)
+        }
     };
     println!("  a seek {seeking}");
     if let Some(bits) = info.bits_per_sample {

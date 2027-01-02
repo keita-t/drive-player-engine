@@ -7,12 +7,14 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr, slice,
     sync::Arc,
+    time::Duration,
 };
 
 use drive_player_engine::{ByteSource, MediaError};
 use ffmpeg_sys::*;
 
 use crate::{
+    contents::{Contents, ENOUGH_FOR_A_PACKET, LONGEST_TAG, find_packet},
     error::{check, message},
     matroska,
     steady::Steady,
@@ -28,6 +30,10 @@ const LIST_END: usize = 4 * 1024;
 /// How many seconds a cluster of a Matroska file can last: the times in it are numbers of milliseconds of 16 bits. An index that
 /// has all clusters has no longer gaps.
 const LONGEST_CLUSTER: f64 = 33.0;
+
+/// How far apart FFmpeg's timestamps are of stretches of the media that do not go on from each other, as far as is known. No media
+/// is that long.
+const APART: i64 = 1 << 44;
 
 /// How many stretches of [`READ_SIZE`] are kept of what is read to open a media.
 const KEPT: usize = 8;
@@ -193,6 +199,21 @@ unsafe extern "C" fn seek(cursor: *mut c_void, offset: i64, whence: c_int) -> i6
     cursor.seek(offset, whence)
 }
 
+/// A stretch of the media that begins where an estimate led, and goes on as far as was read from there.
+///
+/// FFmpeg remembers the places of all packets that it reads, by their timestamps. Here these are not the right ones, and must not
+/// mix with those that are. So to FFmpeg this is a part of the media that comes long after everything else.
+#[derive(Clone, Copy)]
+struct Estimate {
+    /// Where it begins, and the timestamp that FFmpeg has for that.
+    place: i64,
+    beginning: i64,
+    /// How much later that is than the time the packets are said to have.
+    offset: i64,
+    /// How much later the packets should be said to be, once that is known. What was said stays as it is until the next seek.
+    error: Option<i64>,
+}
+
 /// A media opened by FFmpeg, and the audio stream of it that is played.
 pub(crate) struct Input {
     context: *mut AVFormatContext,
@@ -202,8 +223,17 @@ pub(crate) struct Input {
     stream: usize,
     /// The timestamp of the stream's first packet, once it was read.
     beginning: Option<i64>,
+    /// How that packet begins, and how long it is.
+    first: [u8; 4],
+    duration: i64,
     /// Tells where the packets are, if that can be calculated.
     steady: Option<Steady>,
+    /// Tells about where they are, if it cannot.
+    contents: Option<Contents>,
+    /// The last stretch that was reached by that, whether it is being read, and how many there were before it.
+    estimate: Option<Estimate>,
+    is_within_estimate: bool,
+    estimates: i64,
     /// How many bytes may be read to get to a place, rather than calculating where it is, which takes some reads as well.
     near: u64,
 }
@@ -225,6 +255,13 @@ impl Input {
         // SAFETY: the context is open, and FFmpeg uses it only during the calls to it.
         unsafe { (*input.io).direct = 1 };
         Ok(input)
+    }
+
+    /// Has FFmpeg keep so many places at most. Whenever there are as many it gives up every other one.
+    #[cfg(test)]
+    pub fn keep_few_places(&mut self, most: usize) {
+        // SAFETY: the context is open, and FFmpeg only looks at this.
+        unsafe { (*self.context).max_index_size = (most * size_of::<AVIndexEntry>()) as _ };
     }
 
     /// Gives up all that was read so far.
@@ -252,7 +289,13 @@ impl Input {
                 cursor,
                 stream: 0,
                 beginning: None,
+                first: [0; 4],
+                duration: 0,
                 steady: None,
+                contents: None,
+                estimate: None,
+                is_within_estimate: false,
+                estimates: 0,
                 near: READ_SIZE as u64,
             };
             let context = avformat_alloc_context();
@@ -447,11 +490,18 @@ impl Input {
                         if self.beginning.is_none() {
                             self.beginning = Some(timestamp);
                             // SAFETY: as above.
-                            self.steady = Steady::measure(self, unsafe { &*packet })
+                            self.look_around(unsafe { &*packet })
                                 // SAFETY: as above.
                                 .inspect_err(|_| unsafe { av_packet_unref(packet) })?;
                             // SAFETY: as in `size`.
                             unsafe { (*self.cursor).opening.is_over = true };
+                        }
+                        if let Some(estimate) = self.estimate.filter(|_| self.is_within_estimate) {
+                            // SAFETY: as above.
+                            let packet = unsafe { &mut *packet };
+                            for timestamp in [&mut packet.pts, &mut packet.dts] {
+                                *timestamp -= if *timestamp == AV_NOPTS_VALUE { 0 } else { estimate.offset };
+                            }
                         }
                         return Ok(true);
                     }
@@ -461,6 +511,40 @@ impl Input {
                 code => return Err(MediaError::Corrupt(message(code))),
             }
         }
+    }
+
+    /// Finds out from the `first` packet, and what is close to it, how others can be found if FFmpeg has no way to do that.
+    fn look_around(&mut self, first: &AVPacket) -> Result<(), MediaError> {
+        self.steady = Steady::measure(self, first)?;
+        let states_length = self.format().duration_estimation_method == AVFMT_DURATION_FROM_STREAM;
+        let (Ok(place), false) = (u64::try_from(first.pos), first.data.is_null()) else { return Ok(()) };
+        if self.is_steady() || self.container() != "mp3" || !states_length || first.size < 4 || first.duration <= 0 {
+            return Ok(());
+        }
+        // SAFETY: a packet that was read holds so many bytes.
+        self.first.copy_from_slice(unsafe { slice::from_raw_parts(first.data, 4) });
+        self.duration = first.duration;
+        // FFmpeg has just read the tag, which is right before the first packet. What comes before that may be a large picture.
+        let (start, bytes) = self.kept_before(place, LONGEST_TAG);
+        self.contents = Contents::find(&bytes, start).filter(|contents| contents.is_within(self.size()));
+        Ok(())
+    }
+
+    /// How far off an [estimated](Self::seek_near) place can be at most, if there are any.
+    pub fn error(&self) -> Option<Duration> {
+        let (packets, unit) = (self.contents.as_ref()?.error(), self.stream().time_base);
+        let seconds = packets as f64 * self.duration as f64 * f64::from(unit.num) / f64::from(unit.den);
+        Some(Duration::from_secs_f64(seconds))
+    }
+
+    /// The timestamp at which the last packet ends, if the media says how many there are.
+    pub fn end_of_packets(&self) -> Option<i64> {
+        self.contents.as_ref().map(|contents| self.timestamp_of(contents.packets()))
+    }
+
+    /// The timestamp of the packet with a number.
+    fn timestamp_of(&self, packet: u64) -> i64 {
+        self.beginning().unwrap_or(0) + packet as i64 * self.duration
     }
 
     /// Whether the place of every packet can be calculated, for all that is known.
@@ -509,12 +593,16 @@ impl Input {
     /// Whether hardly anything has to be read to get to `place`, which is that of `timestamp`, from the last one before it that
     /// FFmpeg knows.
     pub fn is_near(&self, place: u64, timestamp: i64) -> bool {
+        self.known_before(timestamp).is_some_and(|known| known.pos as u64 + self.near >= place)
+    }
+
+    /// The last place at or before `timestamp` that FFmpeg knows.
+    fn known_before(&self, timestamp: i64) -> Option<AVIndexEntry> {
         // SAFETY: as in `places`.
-        let known = unsafe {
+        unsafe {
             let stream = *self.format().streams.add(self.stream);
-            avformat_index_get_entry_from_timestamp(stream, timestamp, AVSEEK_FLAG_BACKWARD).as_ref()
-        };
-        known.is_some_and(|known| known.pos as u64 + self.near >= place)
+            avformat_index_get_entry_from_timestamp(stream, timestamp, AVSEEK_FLAG_BACKWARD).as_ref().copied()
+        }
     }
 
     /// Moves to the last place the audio can be decoded from at or before `timestamp`.
@@ -522,6 +610,14 @@ impl Input {
         // There is nothing before the first packet, and some demuxers refuse to look for it.
         let beginning = self.beginning.unwrap_or(i64::MIN);
         let timestamp = timestamp.max(beginning);
+        self.correct_estimate();
+        self.estimate = self.estimate.filter(|estimate| estimate.error.is_some());
+        self.is_within_estimate = false;
+        if let Some(estimate) = self.estimate
+            && estimate.offset + timestamp >= estimate.beginning
+        {
+            return self.go_within(estimate, timestamp);
+        }
         // FFmpeg's demuxer for CAF goes back to the first frame that is heard, and not to the encoder's delay before it, without
         // which that frame does not come out right. The one for Matroska goes there, but has the delay cut off only once.
         if self.container() == "caf" && timestamp < 0 || self.is_matroska() && timestamp == beginning {
@@ -539,6 +635,108 @@ impl Input {
         if let Some(steady) = self.steady.take() {
             self.steady = steady.point_out(self, timestamp)?;
         }
+        self.send_to(timestamp)?;
+        if self.estimates > 0 {
+            // FFmpeg reads on from the last place it knows to find another one. But now that was where an estimate led.
+            self.read_up_to(timestamp)?;
+            self.send_to(timestamp)?;
+        }
+        Ok(())
+    }
+
+    /// As [`seek`](Self::seek), but to about `timestamp`, if that could only be found by reading everything before it. Says whether
+    /// that is so. Then the packets have timestamps that go on from there.
+    pub fn seek_near(&mut self, timestamp: i64) -> Result<bool, MediaError> {
+        self.correct_estimate();
+        let entry = self.contents.as_ref().and_then(|contents| {
+            let packet = (timestamp - self.beginning().unwrap_or(0)).max(0) / self.duration;
+            contents.before(packet as u64).map(|entry| (entry, contents.packets_between_entries()))
+        });
+        let Some(((packet, place), between)) = entry else { return self.seek(timestamp).map(|()| false) };
+        // From an entry of the table it is read on up to the target. So any place will do that is no further from that.
+        let is_known = |offset: i64| {
+            let reach = between as i64 * self.duration;
+            self.known_before(offset + timestamp).is_some_and(|known| known.timestamp >= offset + timestamp - reach)
+        };
+        if let Some(estimate) = self.estimate.filter(|estimate| is_known(estimate.offset)) {
+            return self.go_within(estimate, timestamp).map(|()| estimate.error.is_none());
+        }
+        // Nor is it worth an error if the right place is about as far as the next read goes.
+        if is_known(0) || self.is_near(place, timestamp) {
+            return self.seek(timestamp).map(|()| false);
+        }
+        let bytes = self.turn_to(place..place + ENOUGH_FOR_A_PACKET)?;
+        // SAFETY: an open stream has codec parameters.
+        let sample_rate = unsafe { (*self.stream().codecpar).sample_rate }.max(1);
+        // SAFETY: plain arithmetic on valid fractions.
+        let frames =
+            unsafe { av_rescale_q(self.duration, self.stream().time_base, AVRational { num: 1, den: sample_rate }) };
+        let Some(at) = find_packet(&bytes, &self.first, frames, sample_rate as u32) else {
+            return self.seek(timestamp).map(|()| false);
+        };
+        self.estimates += 1;
+        let offset = self.estimates * APART;
+        let place = (place + at as u64) as i64;
+        let estimate = Estimate { place, beginning: offset + self.timestamp_of(packet), offset, error: None };
+        self.estimate = Some(estimate);
+        self.go_within(estimate, timestamp).map(|()| true)
+    }
+
+    /// Goes back to what was read since the last seek, by the timestamp it had then.
+    pub fn resume(&mut self, timestamp: i64) -> Result<(), MediaError> {
+        match self.estimate.filter(|_| self.is_within_estimate) {
+            Some(estimate) => self.go_within(estimate, timestamp),
+            None => self.seek(timestamp),
+        }
+    }
+
+    /// Whether what is read is in a stretch that an estimate led to.
+    pub fn is_within_estimate(&self) -> bool {
+        self.is_within_estimate
+    }
+
+    /// Takes note of how much later the timestamps should have been in the stretch that an estimate led to. They are from the next
+    /// seek on.
+    pub fn note_error(&mut self, later: i64) {
+        if let Some(estimate) = &mut self.estimate {
+            estimate.error = Some(later);
+        }
+    }
+
+    fn correct_estimate(&mut self) {
+        if let Some(Estimate { offset, error: Some(error), .. }) = &mut self.estimate {
+            *offset -= std::mem::take(error);
+        }
+    }
+
+    fn go_within(&mut self, estimate: Estimate, timestamp: i64) -> Result<(), MediaError> {
+        self.is_within_estimate = true;
+        // Any place before this is in another stretch. FFmpeg may have forgotten this one: whenever it knows too many it gives up
+        // every other one.
+        self.add_place(estimate.place, estimate.beginning);
+        self.send_to((estimate.offset + timestamp).max(estimate.beginning))
+    }
+
+    /// Reads the packets up to the one at `timestamp`, for FFmpeg to know where they are.
+    fn read_up_to(&mut self, timestamp: i64) -> Result<(), MediaError> {
+        // SAFETY: the packet is this function's own.
+        unsafe {
+            let mut packet = av_packet_alloc();
+            if packet.is_null() {
+                return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
+            }
+            let mut more = Ok(true);
+            while matches!(more, Ok(true)) {
+                more = self.read(packet).map(|is_one| is_one && (*packet).pts < timestamp);
+                av_packet_unref(packet);
+            }
+            av_packet_free(&mut packet);
+            more.map(|_| ())
+        }
+    }
+
+    /// Has FFmpeg go to the last place it can find at or before `timestamp`.
+    fn send_to(&mut self, timestamp: i64) -> Result<(), MediaError> {
         // SAFETY: the context is open, and the stream is one of its own.
         let code = unsafe { avformat_seek_file(self.context, self.stream as c_int, i64::MIN, timestamp, timestamp, 0) };
         check(code)
