@@ -90,7 +90,8 @@ mod tests {
         unsafe {
             let mut packet = av_packet_alloc();
             let next = input.read(packet).unwrap().then(|| Packet {
-                timestamp: (*packet).pts,
+                // In an Ogg file the last ones have none, but all have a page.
+                timestamp: input.page().and_then(|page| input.end_of_page(page)).unwrap_or((*packet).pts),
                 position: (*packet).pos,
                 bytes: slice::from_raw_parts((*packet).data, (*packet).size as usize).to_vec(),
             });

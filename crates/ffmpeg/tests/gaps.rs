@@ -4,7 +4,7 @@ mod common;
 
 use std::{fs, sync::Arc};
 
-use common::{BrokenOff, change_pages, largest_difference, open, read_all};
+use common::{BrokenOff, beside_pictures, change_pages, largest_difference, open, read_all, straddle};
 use drive_player_engine::{AudioReader, Length};
 
 /// Files with the sound of a fixture, and a gap.
@@ -37,6 +37,11 @@ fn add(bytes: &mut [u8], more: u64) {
     let sum = bytes.iter().fold(0, |sum, byte| sum << 8 | u64::from(*byte)) + more;
     let size = bytes.len();
     bytes.copy_from_slice(&sum.to_be_bytes()[8 - size..]);
+}
+
+/// An Ogg file as it is, and with packets that go on from one page to the next.
+fn both(bytes: &[u8], case: &str) -> [(Vec<u8>, String); 2] {
+    [(bytes.to_vec(), case.to_owned()), (straddle(bytes), format!("{case}, across pages"))]
 }
 
 /// Has a Matroska file say that it is so many milliseconds longer.
@@ -252,6 +257,23 @@ fn what_is_damaged_leaves_a_gap() {
         let nothing = if is_gap { vec![0.0; to - from] } else { vec![] };
         assert!(heard == [&sound[..from], &nothing, &sound[to..]].concat(), "{packets:?}: {}", heard.len() / 2);
     }
+    // A page of Ogg has a checksum, and is left out as a whole. There is one packet on each in one of these files, and many in the other.
+    for file in ["ogg-flac-long.oga", "ogg-flac-s24.oga"] {
+        let bytes = fixture(file);
+        let sound = read_all(&mut *reader(&bytes)).unwrap();
+        // Where each page begins, and the frame that it does not begin before.
+        let mut pages = vec![(0, 0)];
+        change_pages(bytes.clone(), |number, page| {
+            pages.push((pages[number].0 + page.len(), u64::from_le_bytes(page[6..14].try_into().unwrap()) as usize));
+        });
+        for number in [3, 4] {
+            let mut damaged = bytes.clone();
+            damaged[pages[number].0 + 2_000] ^= 1;
+            let (from, to) = (2 * pages[number].1, 2 * pages[number + 1].1);
+            let expected = [&sound[..from], &vec![0.0; to - from], &sound[to..]].concat();
+            assert!(heard(&damaged, file) == expected, "page {number} of {file}");
+        }
+    }
 }
 
 /// A recording of a broadcast begins anywhere in it, with the time that went by before.
@@ -264,10 +286,45 @@ fn what_was_before_the_beginning_is_no_gap() {
                 let old = u64::from_le_bytes(*position);
                 *position = if old == 0 { old } else { old + later }.to_le_bytes();
             });
-            let case = format!("{file} from {later}");
             let length = reader(&fixture(file)).info().length;
+            for (bytes, case) in both(&bytes, &format!("{file} from {later}")) {
+                assert_eq!(reader(&bytes).info().length, length, "{case}");
+                assert!(heard(&bytes, &case) == read_all(&mut *reader(&fixture(file))).unwrap(), "{case}");
+            }
+        }
+    }
+    // A page that says something else than two others is wrong, and there can be a gap behind the first one all the same.
+    for file in ["ogg-flac-long.oga", "opus-long.opus", "vorbis-long.ogg"] {
+        let (sound, length) = (read_all(&mut *reader(&fixture(file))).unwrap(), reader(&fixture(file)).info().length);
+        let mut times = Vec::new();
+        change_pages(fixture(file), |_, page| times.push(u64::from_le_bytes(page[6..14].try_into().unwrap())));
+        let saying = |later: &dyn Fn(usize) -> u64| {
+            change_pages(fixture(file), |number, page| {
+                if number >= 2 {
+                    page[6..14].copy_from_slice(&(times[number] + later(number)).to_le_bytes());
+                }
+            })
+        };
+        let wrong = |page: usize| saying(&move |number| 100_000 + if number == page { 700 } else { 0 });
+        for (bytes, case) in [2, 3, 4].into_iter().flat_map(|page| both(&wrong(page), &format!("{file}, page {page}")))
+        {
             assert_eq!(reader(&bytes).info().length, length, "{case}");
-            assert!(heard(&bytes, &case) == read_all(&mut *reader(&fixture(file))).unwrap(), "{case}");
+            assert!(read_all(&mut *reader(&bytes)).unwrap() == sound, "{case}");
+        }
+        for (bytes, case) in both(&saying(&|number| if number == 2 { 100_000 } else { 150_000 }), file) {
+            let first = 2 * (times[2] as usize - if file.ends_with(".opus") { 312 } else { 0 });
+            let expected = [&sound[..first], &vec![0.0; 2 * 50_000], &sound[first..]].concat();
+            assert!(heard(&bytes, &format!("a gap behind the first page of {case}")) == expected, "{case}");
+        }
+        // If each of them says something else nobody knows, and then all of it is heard.
+        for (bytes, case) in both(&saying(&|number| 1_000 * number as u64), file) {
+            // Nor how much of the end is too much.
+            let Length::Exact(length) = length else { panic!("{case}") };
+            let more = 1_000 * (times.len() as u64 - 1);
+            assert_eq!(reader(&bytes).info().length, Length::Exact(length + more), "{case}");
+            let heard = read_all(&mut *reader(&bytes)).unwrap();
+            assert!(heard.len() >= sound.len(), "{case}, of which each page says something else");
+            assert!(heard[..sound.len()] == sound, "{case}, of which each page says something else");
         }
     }
     // Nor is what an encoder put before the sound, however long it is. Opus counts that in.
@@ -295,8 +352,10 @@ fn what_is_too_much_on_the_first_page_is_not_heard() {
             *time = old.saturating_sub(much).to_le_bytes();
         });
         let (case, sound) = (format!("{much} of {file}"), read_all(&mut *reader(&fixture(file))).unwrap());
-        assert_eq!(reader(&bytes).info().length, Length::Exact(sound.len() as u64 / 2 - much), "{case}");
-        assert!(heard(&bytes, &case) == sound[2 * much as usize..], "{case}");
+        for (bytes, case) in both(&bytes, &case) {
+            assert_eq!(reader(&bytes).info().length, Length::Exact(sound.len() as u64 / 2 - much), "{case}");
+            assert!(heard(&bytes, &case) == sound[2 * much as usize..], "{case}");
+        }
         // Nothing is missing at the end either if the time of the page before the last one is wrong.
         let mut times = Vec::new();
         change_pages(bytes.clone(), |_, page| times.push(u64::from_le_bytes(page[6..14].try_into().unwrap())));
@@ -309,10 +368,10 @@ fn what_is_too_much_on_the_first_page_is_not_heard() {
     }
 }
 
-/// Of a page that is the first and the last one, what is too much comes last. FFmpeg does not cut off all of it, or a little more.
+/// Of a page that is the first and the last one, what is too much comes last.
 #[test]
 fn all_on_one_page_begins_at_its_beginning() {
-    for file in ["vorbis-a.ogg", "vorbis-b.ogg", "vorbis-low.ogg", "ogg-flac-a.oga"] {
+    for file in ["vorbis-a.ogg", "vorbis-b.ogg", "vorbis-low.ogg", "ogg-flac-a.oga", "opus-a.opus", "opus-b.opus"] {
         let (mut headers, mut segments, mut content, mut last) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         change_pages(fixture(file), |number, page| {
             if number < 2 {
@@ -326,10 +385,36 @@ fn all_on_one_page_begins_at_its_beginning() {
         });
         last.push(segments.len().try_into().unwrap());
         let bytes = change_pages([headers, last, segments, content].concat(), |_, _| ());
-        let (heard, sound) = (heard(&bytes, file), read_all(&mut *reader(&fixture(file))).unwrap());
-        assert!(heard.len().abs_diff(sound.len()) <= 2 * 256, "{file}: {} and not {}", heard.len(), sound.len());
-        let common = heard.len().min(sound.len());
-        assert!(heard[..common] == sound[..common], "{file}");
+        let sound = read_all(&mut *reader(&fixture(file))).unwrap();
+        assert!(heard(&bytes, file) == sound, "{file}");
+        // If it says that it ends before it begins, that cannot be.
+        let bytes = change_pages(bytes, |number, page| {
+            if number == 2 {
+                page[6..14].fill(0);
+            }
+        });
+        let all = read_all(&mut *reader(&bytes)).unwrap();
+        assert!(all.len() >= sound.len() && all[..sound.len()] == sound, "{file} without an end");
+    }
+}
+
+/// What an encoder puts behind the sound can be more than a packet. The last page tells by saying that it ends before.
+#[test]
+fn what_is_too_much_on_the_last_page_is_not_heard() {
+    for (file, much) in
+        [("opus-a.opus", 2_500), ("vorbis-a.ogg", 2_500), ("opus-long.opus", 1_000), ("vorbis-long.ogg", 1)]
+    {
+        let sound = read_all(&mut *reader(&fixture(file))).unwrap();
+        let bytes = change_pages(fixture(file), |_, page| {
+            if page[5] & 4 != 0 {
+                let time: &mut [u8; 8] = (&mut page[6..14]).try_into().unwrap();
+                *time = (u64::from_le_bytes(*time) - much).to_le_bytes();
+            }
+        });
+        for (bytes, case) in both(&bytes, &format!("{much} of {file}")) {
+            assert_eq!(reader(&bytes).info().length, Length::Exact(sound.len() as u64 / 2 - much), "{case}");
+            assert!(heard(&bytes, &case) == sound[..sound.len() - 2 * much as usize], "{case}");
+        }
     }
 }
 
@@ -347,19 +432,32 @@ fn not_every_timestamp_is_believed() {
     let at = find(&bytes, &[0x44, 0x89, 0x88])[0] + 3;
     bytes[at..][..8].copy_from_slice(&104_f64.to_be_bytes());
     assert!(read_all(&mut *reader(&bytes)).unwrap() == sound("mka-s16.mka"), "behind the end");
-    // Or of a single page, which says when it ends, and with that when the next one begins.
-    for file in ["ogg-flac-long.oga", "opus-long.opus", "vorbis-long.ogg", "ogg-flac-a.oga", "opus-a.opus"] {
-        let expected = sound(file);
-        for (page, frames) in [(3, 10_000), (3, 100_000), (2, 10_000), (3, 100_000_000), (4, 7_000)] {
+    // Or of a single page, which says when it ends, and with that when the next one begins. The first one also seems to say where the
+    // media does.
+    for file in
+        ["ogg-flac-long.oga", "opus-long.opus", "vorbis-long.ogg", "ogg-flac-a.oga", "opus-a.opus", "vorbis-a.ogg"]
+    {
+        let (expected, length) = (sound(file), reader(&fixture(file)).info().length);
+        let mut pages = 0;
+        change_pages(fixture(file), |_, _| pages += 1);
+        let others = [(3, 10_000), (3, 100_000), (3, -9_000), (3, 100_000_000), (4, 7_000), (4, -700)];
+        let first = [-i64::MAX, -700, 1_000, 10_000, 200_000_000, 1 << 61].map(|frames| (2, frames));
+        let before_last = [-9_000, 7_000, 300_000].map(|frames| (pages - 2, frames));
+        for (page, frames) in first.into_iter().chain(others).chain(before_last) {
             let bytes = change_pages(fixture(file), |number, bytes| {
                 if number == page {
                     let time: &mut [u8; 8] = (&mut bytes[6..14]).try_into().unwrap();
-                    *time = (u64::from_le_bytes(*time) + frames).to_le_bytes();
+                    // Less than zero would mean that there is no time at all.
+                    *time = i64::from_le_bytes(*time).saturating_add(frames).max(0).to_le_bytes();
                 }
             });
-            let heard = read_all(&mut *reader(&bytes)).unwrap();
-            assert_eq!(heard.len(), expected.len(), "page {page} of {file} says {frames} frames more");
-            assert!(heard == expected, "page {page} of {file} says {frames} frames more");
+            for (bytes, case) in both(&bytes, &format!("page {page} of {file} says {frames} frames more")) {
+                assert_eq!(reader(&bytes).info().length, length, "{case}");
+                // A seek only knows the first one of them from before.
+                let heard = if page == 2 { heard(&bytes, &case) } else { read_all(&mut *reader(&bytes)).unwrap() };
+                assert_eq!(heard.len(), expected.len(), "{case}");
+                assert!(heard == expected, "{case}");
+            }
         }
     }
     // Two pages in a row, and that is behind the end.
@@ -380,7 +478,12 @@ fn not_every_timestamp_is_believed() {
 
 #[test]
 fn where_there_is_nothing_it_is_silent() {
-    for gap in all() {
+    let pages = || all().into_iter().filter(|gap| gap.bytes.starts_with(b"OggS"));
+    let straddled = pages().map(|gap| Gap { bytes: straddle(&gap.bytes), ..gap });
+    // Between the few pages of the others FFmpeg would take the pictures for the sound.
+    let long = pages().filter(|gap| gap.file.contains("long"));
+    let beside = long.map(|gap| Gap { bytes: beside_pictures(&straddle(&gap.bytes)), ..gap });
+    for gap in all().into_iter().chain(straddled).chain(beside) {
         let case = format!("{} with {} frames of nothing", gap.file, gap.frames);
         let sound = read_all(&mut *reader(&fixture(gap.file))).unwrap();
         let mut reader = reader(&gap.bytes);

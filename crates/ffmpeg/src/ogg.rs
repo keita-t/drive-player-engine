@@ -20,6 +20,8 @@ pub(crate) struct Page {
     /// Where it is in the file.
     pub at: u64,
     pub end: u64,
+    /// Whether it begins with the rest of a packet from the page before.
+    pub is_continued: bool,
     /// Whether it is the first one of its stream, and the last one.
     pub begins_stream: bool,
     pub ends_stream: bool,
@@ -40,6 +42,7 @@ impl Page {
         Some(Self {
             at,
             end: at + size as u64,
+            is_continued: header[5] & 1 != 0,
             begins_stream: header[5] & 2 != 0,
             ends_stream: header[5] & 4 != 0,
             time: i64::from_le_bytes(header[6..14].try_into().ok()?),

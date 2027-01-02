@@ -177,3 +177,72 @@ pub fn change_pages(mut bytes: Vec<u8>, mut change: impl FnMut(usize, &mut [u8])
     }
     bytes
 }
+
+/// An Ogg file of which the pages with sound begin with the rest of a packet, wherever it is large enough for that. Some packets are
+/// even on three pages, of which the one in the middle states no time, as nothing ends there.
+pub fn straddle(bytes: &[u8]) -> Vec<u8> {
+    const CONTINUED: u8 = 1;
+    let mut pages: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+    change_pages(bytes.to_vec(), |number, page| {
+        let end = 27 + usize::from(page[26]);
+        let (mut header, mut segments, mut content) =
+            (page[..26].to_vec(), page[27..end].to_vec(), page[end..].to_vec());
+        // All of a packet but its last segment is of full ones.
+        let full = segments.iter().take_while(|size| **size == 255).count();
+        if number >= 2 && full > 0 {
+            let nothing_ends = [&header[..5], &[0], &[0xff; 8], &header[14..]].concat();
+            if number == 2 {
+                // The headers end with their page.
+                pages.push((nothing_ends.clone(), vec![], vec![]));
+            }
+            let before = pages.last_mut().unwrap();
+            let moved = (1 + number % 5).min(full).min(255 - before.1.len());
+            before.1.extend(segments.drain(..moved));
+            before.2.extend(content.drain(..255 * moved));
+            if moved > 0 {
+                header[5] |= CONTINUED;
+                if number % 2 == 0 && moved < full {
+                    let (size, rest) = (segments.remove(0), content.split_off(255));
+                    let middle = [&nothing_ends[..5], &[CONTINUED], &nothing_ends[6..]].concat();
+                    pages.push((middle, vec![size], std::mem::replace(&mut content, rest)));
+                }
+            }
+        }
+        pages.push((header, segments, content));
+    });
+    let page = |(header, segments, content): (Vec<u8>, Vec<u8>, Vec<u8>)| {
+        [header, vec![segments.len().try_into().unwrap()], segments, content].concat()
+    };
+    change_pages(pages.into_iter().flat_map(page).collect(), |_, _| ())
+}
+
+/// An Ogg file as another one, whose stream has this number.
+pub fn with_stream(bytes: &[u8], number: u32) -> Vec<u8> {
+    change_pages(bytes.to_vec(), |_, page| page[14..18].copy_from_slice(&number.to_le_bytes()))
+}
+
+/// An Ogg file with something else beside the sound, as large as pictures: one that takes five pages between two of the sound.
+pub fn beside_pictures(bytes: &[u8]) -> Vec<u8> {
+    const NUMBER: u32 = 5;
+    let (mut headers, mut all) = (Vec::new(), Vec::new());
+    change_pages(with_stream(&fs::read(directory().join("vorbis-b.ogg")).unwrap(), NUMBER), |_, page| {
+        headers.push(page.to_vec())
+    });
+    let page = |part: u8| {
+        // No time where nothing ends, and the rest of what began before.
+        let (time, flags, last) = if part == 4 { (0, 1, 0) } else { (u8::MAX, u8::from(part > 0), 255) };
+        let header = [&b"OggS\0"[..], &[flags], &[time; 8], &NUMBER.to_le_bytes(), &[0; 8], &[255]].concat();
+        [header, vec![255; 254], vec![last], vec![b'p'; 254 * 255 + usize::from(last)]].concat()
+    };
+    let picture: Vec<_> = (0..5).flat_map(page).collect();
+    change_pages(bytes.to_vec(), |number, page| {
+        all.extend_from_slice(page);
+        match number {
+            0 | 1 => all.extend_from_slice(&headers[number]),
+            // By the first pages with sound FFmpeg tells which one that is, and by the last page where it ends.
+            4.. if page[5] & 4 == 0 => all.extend_from_slice(&picture),
+            _ => {}
+        }
+    });
+    change_pages(all, |_, _| ())
+}

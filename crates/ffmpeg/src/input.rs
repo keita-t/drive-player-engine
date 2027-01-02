@@ -1,6 +1,7 @@
 //! Reading a media's packets from a [`ByteSource`].
 
 use std::{
+    collections::VecDeque,
     ffi::{CStr, c_int, c_void},
     io,
     ops::Range,
@@ -25,6 +26,10 @@ use crate::{
 /// compressed second of music is some tens of kilobytes.
 const READ_SIZE: c_int = 64 * 1024;
 
+/// The timestamp of the first packet of an Ogg file, which is before all others whatever the pages say. FFmpeg would find it by what its
+/// page says, which can be wrong.
+const BEGINNING: i64 = i64::MIN / 2;
+
 /// By then the list at the beginning of a Matroska file has ended. Most have about a hundred bytes.
 const LIST_END: usize = 4 * 1024;
 
@@ -39,6 +44,9 @@ const APART: i64 = 1 << 44;
 /// How many stretches of [`READ_SIZE`] are kept of what is read to open a media.
 const KEPT: usize = 8;
 
+/// How much is kept at most of what was read since a page of an Ogg file. There are seconds of pictures between two of them with sound.
+const LATEST: usize = 32 * READ_SIZE as usize;
+
 /// The bytes as FFmpeg reads them: a cursor over a [`ByteSource`].
 ///
 /// To FFmpeg a read that fails and the end of a file are the same: a demuxer that runs into either gives the packets it
@@ -49,6 +57,8 @@ struct Cursor {
     position: u64,
     failure: Option<io::Error>,
     opening: Opening,
+    /// Only for an Ogg file, or as long as it is not known to be none.
+    latest: Option<Latest>,
 }
 
 impl Cursor {
@@ -59,9 +69,19 @@ impl Cursor {
         }
         let wanted = buffer.len().min(usize::try_from(left).unwrap_or(usize::MAX));
         let buffer = &mut buffer[..wanted];
+        if let Some(latest) = &mut self.latest
+            && latest.from(self.position).is_none()
+        {
+            // It is read from somewhere else on. What was read to open the media may go up to there.
+            let (position, bytes) = self.opening.before(self.position, LATEST as u64);
+            *latest = Latest { position, bytes };
+        }
         let read = self.opening.read(&*self.bytes, self.position, buffer);
         match read {
             Ok(read) => {
+                if let Some(latest) = &mut self.latest {
+                    latest.add(self.position, &buffer[..read]);
+                }
                 self.position += read as u64;
                 read as c_int
             }
@@ -161,6 +181,34 @@ impl Opening {
     }
 }
 
+/// What was read last, as far as it is in one piece. Of a page of an Ogg file FFmpeg only gives the packets. Its own buffer may no longer
+/// have the beginning of a page that it has just read, and would read all of it again for that.
+#[derive(Default)]
+struct Latest {
+    position: u64,
+    bytes: Vec<u8>,
+}
+
+impl Latest {
+    /// Adds what was `read` from a `position` that it goes up to or beyond.
+    fn add(&mut self, position: u64, read: &[u8]) {
+        self.bytes.truncate((position - self.position) as usize);
+        self.bytes.extend_from_slice(read);
+        self.drop_before(self.position + self.bytes.len().saturating_sub(LATEST) as u64);
+    }
+
+    fn drop_before(&mut self, position: u64) {
+        let before = position.saturating_sub(self.position).min(self.bytes.len() as u64);
+        self.bytes.drain(..before as usize);
+        self.position += before;
+    }
+
+    /// All of it from `position` on, if it has that.
+    fn from(&self, position: u64) -> Option<&[u8]> {
+        self.bytes.get(usize::try_from(position.checked_sub(self.position)?).ok()?..)
+    }
+}
+
 /// Reads the first bytes of a media.
 ///
 /// To find a place in a Matroska file FFmpeg needs the index, and it reads that only when it is first asked for a place. Until
@@ -215,6 +263,24 @@ struct Estimate {
     error: Option<i64>,
 }
 
+/// A packet that is read before it is asked for.
+struct Packet(*mut AVPacket);
+
+impl Packet {
+    fn new() -> Result<Self, MediaError> {
+        // SAFETY: this has no requirements.
+        let packet = unsafe { av_packet_alloc() };
+        if packet.is_null() { Err(io::Error::from(io::ErrorKind::OutOfMemory).into()) } else { Ok(Self(packet)) }
+    }
+}
+
+impl Drop for Packet {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns it.
+        unsafe { av_packet_free(&mut self.0) };
+    }
+}
+
 /// A media opened by FFmpeg, and the audio stream of it that is played.
 pub(crate) struct Input {
     context: *mut AVFormatContext,
@@ -224,10 +290,13 @@ pub(crate) struct Input {
     stream: usize,
     /// Whether it is an Ogg file with several recordings.
     is_chained: bool,
-    /// Where the page is that the last packet of an Ogg file was on, as long as FFmpeg fills in the time of the others on it.
-    page: Option<i64>,
-    /// The first page with sound in an Ogg file.
-    first_page: Option<Page>,
+    /// The page of an Ogg file on which the last packet that was read ended, how many more will end there, and those of them that were
+    /// read but not given out.
+    page: Option<Page>,
+    left: usize,
+    ahead: VecDeque<Packet>,
+    /// Where the first packet of an Ogg file begins.
+    first_place: i64,
     /// The timestamp of the stream's first packet, once it was read.
     beginning: Option<i64>,
     /// How that packet begins, and how long it is.
@@ -286,8 +355,14 @@ impl Input {
         size: u64,
         configure: impl FnOnce(&mut AVFormatContext),
     ) -> Result<Self, MediaError> {
-        let cursor =
-            Box::into_raw(Box::new(Cursor { bytes, size, position: 0, failure: None, opening: Opening::default() }));
+        let cursor = Box::into_raw(Box::new(Cursor {
+            bytes,
+            size,
+            position: 0,
+            failure: None,
+            opening: Opening::default(),
+            latest: Some(Latest::default()),
+        }));
         // SAFETY: each pointer is FFmpeg's own, checked before it is used, and freed by `drop` whatever happens next:
         // `input` owns them from the start.
         unsafe {
@@ -300,7 +375,9 @@ impl Input {
                 stream: 0,
                 is_chained: false,
                 page: None,
-                first_page: None,
+                left: 0,
+                ahead: VecDeque::new(),
+                first_place: 0,
                 beginning: None,
                 first: [0; 4],
                 duration: 0,
@@ -329,8 +406,9 @@ impl Input {
                 (*input.context).flags |= AVFMT_FLAG_NOFILLIN;
             }
             if input.is_ogg() {
-                input.page = Some(-1);
                 input.is_chained = input.ends_with_another_recording()?;
+            } else {
+                (*cursor).latest = None;
             }
             let described = avformat_find_stream_info(input.context, ptr::null_mut());
             check(described).map_err(|code| input.failure_or(|| MediaError::Corrupt(message(code))))?;
@@ -538,6 +616,67 @@ impl Input {
 
     /// Reads the next packet of the audio stream into `packet`, which holds none; `false` at the end.
     pub fn read(&mut self, packet: *mut AVPacket) -> Result<bool, MediaError> {
+        if !self.is_ogg() {
+            return self.read_next(packet);
+        }
+        if self.ahead.is_empty() {
+            self.read_page()?;
+        }
+        let Some(next) = self.ahead.pop_front() else { return Ok(false) };
+        // SAFETY: both are valid, and the caller's holds nothing.
+        unsafe { av_packet_move_ref(packet, next.0) };
+        Ok(true)
+    }
+
+    /// Reads what ends on the next page of an Ogg file, which FFmpeg has read as a whole by the first packet.
+    ///
+    /// FFmpeg concludes something else from the pages for each codec, and is not exact about how much an encoder put behind the sound.
+    /// So each packet is given the timestamp that it has if the last one ends when the page says. On the last page that is not known: the
+    /// sound can go on for longer.
+    fn read_page(&mut self) -> Result<(), MediaError> {
+        loop {
+            let packet = Packet::new()?;
+            if !self.read_next(packet.0)? {
+                break;
+            }
+            // SAFETY: the packet was just read, and nothing else uses it.
+            let read = unsafe { &mut *packet.0 };
+            self.turn_page(read.pos.max(0) as u64)?;
+            (read.pts, read.dts) = (AV_NOPTS_VALUE, AV_NOPTS_VALUE);
+            self.keep_padding(read);
+            self.ahead.push_back(packet);
+            if self.left == 0 {
+                break;
+            }
+        }
+        let page = self.page.filter(|page| self.left == 0 && !page.ends_stream);
+        let Some(mut timestamp) = page.and_then(|page| self.end_of_page(page)) else { return Ok(()) };
+        for packet in self.ahead.iter().rev() {
+            // SAFETY: as above.
+            let packet = unsafe { &mut *packet.0 };
+            timestamp -= packet.duration.max(0);
+            packet.pts = timestamp;
+        }
+        Ok(())
+    }
+
+    /// Has the decoder give out what an encoder put before and behind the sound as well.
+    fn keep_padding(&self, packet: &mut AVPacket) {
+        for index in 0..packet.side_data_elems as usize {
+            // SAFETY: the packet has so many of these, and each has a size of its own.
+            let more = unsafe { &*packet.side_data.add(index) };
+            if more.type_ == AV_PKT_DATA_SKIP_SAMPLES && more.size >= 8 {
+                // SAFETY: it has so many bytes.
+                let numbers = unsafe { slice::from_raw_parts_mut(more.data, 8) };
+                // How much comes before the sound is also told by the header. But only FFmpeg sees another header on the way.
+                let behind = if packet.pos == self.first_place { 0 } else { 4 };
+                numbers[behind..].fill(0);
+            }
+        }
+    }
+
+    /// As [`read`](Self::read), as FFmpeg gives it.
+    fn read_next(&mut self, packet: *mut AVPacket) -> Result<bool, MediaError> {
         loop {
             // SAFETY: the context is open, and `packet` is the caller's own.
             let code = unsafe { av_read_frame(self.context, packet) };
@@ -555,20 +694,18 @@ impl Input {
                     if stream == self.stream {
                         if self.beginning.is_none() {
                             self.beginning = Some(timestamp);
+                            if self.is_ogg() {
+                                // SAFETY: as above.
+                                self.first_place = unsafe { (*packet).pos };
+                                self.beginning = Some(BEGINNING);
+                                self.add_place(self.first_place, BEGINNING);
+                            }
                             // SAFETY: as above.
                             self.look_around(unsafe { &*packet })
                                 // SAFETY: as above.
                                 .inspect_err(|_| unsafe { av_packet_unref(packet) })?;
                             // SAFETY: as in `size`.
                             unsafe { (*self.cursor).opening.is_over = true };
-                        }
-                        if let Some(page) = &mut self.page {
-                            // SAFETY: as above.
-                            let packet = unsafe { &mut *packet };
-                            // What the page states is the time of the first packet on it.
-                            if std::mem::replace(page, packet.pos) == packet.pos {
-                                (packet.pts, packet.dts) = (AV_NOPTS_VALUE, AV_NOPTS_VALUE);
-                            }
                         }
                         if let Some(estimate) = self.estimate.filter(|_| self.is_within_estimate) {
                             // SAFETY: as above.
@@ -590,9 +727,6 @@ impl Input {
     /// Finds out from the `first` packet, and what is close to it, how others can be found if FFmpeg has no way to do that.
     fn look_around(&mut self, first: &AVPacket) -> Result<(), MediaError> {
         self.steady = Steady::measure(self, first)?;
-        if let (true, Ok(place)) = (self.is_ogg(), u64::try_from(first.pos)) {
-            self.first_page = Page::parse(&self.look_at(place..place + ogg::LARGEST_HEADER)?, place);
-        }
         let states_length = self.format().duration_estimation_method == AVFMT_DURATION_FROM_STREAM;
         let (Ok(place), false) = (u64::try_from(first.pos), first.data.is_null()) else { return Ok(()) };
         if self.is_steady() || self.container() != "mp3" || !states_length || first.size < 4 || first.duration <= 0 {
@@ -607,9 +741,89 @@ impl Input {
         Ok(())
     }
 
-    /// The first page with sound in an Ogg file. But for Opus, its time is a timestamp.
-    pub fn first_page(&self) -> Option<Page> {
-        self.first_page
+    /// The page of an Ogg file on which the last packet ended.
+    pub fn page(&self) -> Option<Page> {
+        self.page
+    }
+
+    /// Whether another packet ends there.
+    pub fn is_within_page(&self) -> bool {
+        !self.ahead.is_empty()
+    }
+
+    /// The timestamp at which a page of an Ogg file ends, if it says so.
+    pub fn end_of_page(&self, page: Page) -> Option<i64> {
+        // SAFETY: an open stream has codec parameters.
+        let delay = unsafe { (*self.stream().codecpar).initial_padding };
+        // Opus counts the encoder's delay in, and for others it is not known.
+        Some(page.time).filter(|time| *time >= 0).map(|time| time - i64::from(delay))
+    }
+
+    /// Follows the packets through the pages of an Ogg file to the one on which the next packet ends, which begins at `place`.
+    fn turn_page(&mut self, place: u64) -> Result<(), MediaError> {
+        if self.left > 0 && self.page.is_some_and(|page| page.at == place) {
+            self.left -= 1;
+            return Ok(());
+        }
+        // The first one that ends on a page may have begun on one before.
+        let next = match self.page.filter(|_| self.left == 0) {
+            Some(last) => self.page_with_an_end(last.end, last.stream)?,
+            None => None,
+        };
+        let next = next.filter(|page| page.at == place || page.is_continued && place < page.at);
+        let (page, packets) = match next {
+            Some(page) => (Some(page), page.packets),
+            None => self.begin_at_page(place)?,
+        };
+        (self.page, self.left) = (page, packets - 1);
+        if let Some(page) = page {
+            // SAFETY: as in `size`.
+            let latest = unsafe { (*self.cursor).latest.as_mut() };
+            latest.into_iter().for_each(|latest| latest.drop_before(page.end));
+        }
+        Ok(())
+    }
+
+    /// The page on which the first packet ends when it is read from the page at `place` on, and how many there are of which the last
+    /// part is there.
+    fn begin_at_page(&mut self, place: u64) -> Result<(Option<Page>, usize), MediaError> {
+        let Some(page) = self.header(place)? else { return Ok((None, 1)) };
+        // FFmpeg leaves out the rest of a packet that began before.
+        let packets = page.packets - usize::from(page.is_continued && page.packets > 0);
+        if packets > 0 {
+            return Ok((Some(page), packets));
+        }
+        let page = self.page_with_an_end(page.end, page.stream)?;
+        Ok((page, page.map_or(1, |page| page.packets)))
+    }
+
+    /// The first page of a stream from `place` on where a packet ends, of those that FFmpeg has read. Large ones go on over several pages.
+    fn page_with_an_end(&mut self, mut place: u64, stream: u32) -> Result<Option<Page>, MediaError> {
+        // SAFETY: the context is open.
+        let end = unsafe { avio_seek(self.io, 0, libc::SEEK_CUR) }.max(0) as u64;
+        while place < end
+            && let Some(page) = self.header(place)?
+        {
+            if page.stream == stream && page.packets > 0 {
+                return Ok(Some(page));
+            }
+            place = page.end;
+        }
+        Ok(None)
+    }
+
+    /// The page at `place`, by its header.
+    fn header(&mut self, place: u64) -> Result<Option<Page>, MediaError> {
+        // SAFETY: as in `size`.
+        let latest = unsafe { (*self.cursor).latest.take() };
+        let page = latest.as_ref().and_then(|latest| Page::parse(latest.from(place)?, place));
+        let page = match page {
+            None => self.look_at(place..place + ogg::LARGEST_HEADER).map(|bytes| Page::parse(&bytes, place)),
+            page => Ok(page),
+        };
+        // SAFETY: as above.
+        unsafe { (*self.cursor).latest = latest };
+        page
     }
 
     /// How far off an [estimated](Self::seek_near) place can be at most, if there are any.
@@ -710,12 +924,6 @@ impl Input {
             again.index = std::mem::take(&mut self.index);
             *self = again;
             return Ok(());
-        }
-        if self.page.take().is_some() {
-            // Only some packets of a page state their time. FFmpeg fills in the others, and after a seek it may begin with the
-            // time of one and the bytes of another. It has to do that before, as it reads more to open a media otherwise.
-            // SAFETY: the context is open, and this only changes what it does to packets from now on.
-            unsafe { (*self.context).flags |= AVFMT_FLAG_NOFILLIN };
         }
         if let Some(steady) = self.steady.take() {
             self.steady = steady.point_out(self, timestamp)?;
@@ -825,6 +1033,8 @@ impl Input {
 
     /// Has FFmpeg go to the last place it can find at or before `timestamp`.
     fn send_to(&mut self, timestamp: i64) -> Result<(), MediaError> {
+        (self.page, self.left) = (None, 0);
+        self.ahead.clear();
         // SAFETY: the context is open, and the stream is one of its own.
         let code = unsafe { avformat_seek_file(self.context, self.stream as c_int, i64::MIN, timestamp, timestamp, 0) };
         check(code)
@@ -961,6 +1171,21 @@ mod tests {
         assert_eq!(opening.before(130, 100), (100, (100..130).collect()));
         assert_eq!(opening.before(4, 100), (0, vec![9; 4]));
         assert_eq!((opening.before(140, 10), opening.before(0, 10)), ((140, vec![]), (0, vec![])));
+    }
+
+    #[test]
+    fn what_was_read_last_is_kept_in_one_piece() {
+        let mut latest = Latest { position: 10, bytes: vec![] };
+        latest.add(10, &[1, 2, 7]);
+        latest.add(12, &[3]);
+        latest.add(13, &[4]);
+        assert_eq!((latest.from(12), latest.from(14)), (Some(&[3, 4][..]), Some(&[][..])));
+        assert_eq!((latest.from(9), latest.from(15)), (None, None));
+        latest.drop_before(13);
+        assert_eq!((latest.from(12), latest.from(13)), (None, Some(&[4][..])));
+        latest.drop_before(5);
+        latest.add(14, &vec![6; LATEST]);
+        assert_eq!((latest.from(13), latest.from(14).map(<[_]>::len)), (None, Some(LATEST)));
     }
 
     #[test]

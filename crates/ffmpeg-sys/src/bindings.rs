@@ -2612,6 +2612,7 @@ unsafe extern "C" {
     pub fn av_packet_alloc() -> *mut AVPacket;
     pub fn av_packet_free(pkt: *mut *mut AVPacket);
     pub fn av_packet_unref(pkt: *mut AVPacket);
+    pub fn av_packet_move_ref(dst: *mut AVPacket, src: *mut AVPacket);
     pub fn avcodec_version() -> ::core::ffi::c_uint;
     pub fn avcodec_configuration() -> *const ::core::ffi::c_char;
     pub fn avcodec_license() -> *const ::core::ffi::c_char;

@@ -51,6 +51,14 @@ impl Decoder {
             // The decoder cuts an encoder's delay and padding off, and moves the timestamps by as much. It has to know
             // their unit for that.
             (*decoder.context).pkt_timebase = stream.time_base;
+            if input.is_ogg() && input.codec() == "opus" {
+                // There the delay is counted as sound. The decoder knows it from the header of the codec, of which this is its own copy, and
+                // would cut it off once: when it is new, but not when it goes back to the beginning.
+                let (header, size) = ((*decoder.context).extradata, (*decoder.context).extradata_size);
+                if size >= 12 {
+                    header.add(10).write_bytes(0, 2);
+                }
+            }
             // Where AC-3 leaves something out the decoder puts in noise. This makes it the same noise whenever it is the same
             // sound, and not another one after every seek. No other decoder has this option, and then nothing happens.
             av_opt_set(decoder.context.cast(), c"cons_noisegen".as_ptr(), c"1".as_ptr(), AV_OPT_SEARCH_CHILDREN);

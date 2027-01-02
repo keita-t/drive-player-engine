@@ -268,20 +268,6 @@ Related: [時刻だけが飛ぶファイル](architecture/media.md#時刻だけ�
 Status: 追跡中（2027-01-02）
 Related: [壊れたメディア](architecture/media.md#壊れたメディア)
 
-### ごく短い Vorbis の末尾が欠ける
-
-音全体が一つの page に収まる、ごく短い Vorbis では、FFmpeg が末尾を 128〜256 frame（3〜6 ミリ秒）余分に削ることがある。音の質の設定によって変わり、
-欠けない場合もある。音が欠けるので、
-[例外を認める条件](architecture/contract.md#例外を認める条件)を満たさない。
-
-確認事項:
-
-- [ ] FFmpeg の新しい版で直っているか
-- [ ] 直っていなければ、削られる前の packet から、残りを取り出せるか
-
-Status: 追跡中（2027-01-02）
-Related: [対応形式](architecture/media.md#対応形式)
-
 ### 作る道具がなく、実物で確かめていない形式がある
 
 fixture は FFmpeg と、FFmpeg から使えるエンコーダーで作っている。CAF の AAC と Opus は FFmpeg が書けないため、仕様に沿って

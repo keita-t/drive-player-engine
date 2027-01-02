@@ -1,6 +1,7 @@
 //! The audio of a media as the engine reads it: frames with numbers.
 
 mod gaps;
+mod pages;
 
 use std::{
     collections::VecDeque,
@@ -12,7 +13,7 @@ use drive_player_engine::{
 };
 use ffmpeg_sys::*;
 
-use self::gaps::{SILENT_BLOCK, Silence};
+use self::gaps::SILENT_BLOCK;
 use crate::{
     chain::Chain,
     decoder::Decoder,
@@ -57,11 +58,17 @@ pub(crate) struct FfmpegReader {
     following: VecDeque<(PcmBlock, i64)>,
     /// A block whose memory is used again.
     spare: PcmBlock,
-    /// What comes before the first one of these.
-    silence: Option<Silence>,
+    /// How many frames of silence come before the first one of these.
+    silence: i64,
     /// How many frames of silence there were since the last seek, and how many of sound from where it led up to its target.
     silent: i64,
     settled: i64,
+    /// The number of the first frame that comes out of the decoder. It is negative if that is something an encoder put before the sound.
+    beginning: i64,
+    /// Where the first page of an Ogg file with sound is, and how many frames later it ends than it says, which can be wrong.
+    first_page: Option<(u64, i64)>,
+    /// Where the page is on which the last block ended.
+    page: Option<u64>,
     /// The number of the next frame after `ahead`, by counting from where the last seek led, if that is known.
     counted: Option<i64>,
     /// The number of the same frame, by the last timestamp.
@@ -90,21 +97,26 @@ impl FfmpegReader {
         }
 
         let stream = input.stream();
+        // SAFETY: an open stream has codec parameters.
+        let parameters = unsafe { &*stream.codecpar };
         // Where nothing states when a stream starts, it is with the first sound, but what comes before zero is the encoder's.
         let origin = match stream.start_time {
+            // That of an Ogg file is found out from its pages.
+            _ if input.is_ogg() => 0,
             AV_NOPTS_VALUE if first.pts == AV_NOPTS_VALUE => input.beginning().unwrap_or(0).max(0),
             AV_NOPTS_VALUE => first.pts.max(0),
             start => start,
         };
         let numbering = Numbering::new(origin, stream.time_base, sample_rate);
         // Usually the decoder has already cut off an encoder's delay, on the demuxer's word.
-        let delay = -numbering.frame_at(first.pts).unwrap_or(0);
+        let delay = match numbering.frame_at(first.pts) {
+            _ if input.is_ogg() => parameters.initial_padding.into(),
+            first => -first.unwrap_or(0),
+        };
         let (mut block, timestamp) = (PcmBlock::default(), first.pts);
         fill(&mut block, first)?;
 
         let codec = input.codec();
-        // SAFETY: an open stream has codec parameters.
-        let parameters = unsafe { &*input.stream().codecpar };
         let info = MediaInfo {
             container: input.container(),
             sample_rate,
@@ -131,9 +143,12 @@ impl FfmpegReader {
             ahead: VecDeque::new(),
             following: VecDeque::new(),
             spare: PcmBlock::default(),
-            silence: None,
+            silence: 0,
             silent: 0,
             settled: 0,
+            beginning: -delay,
+            first_page: None,
+            page: None,
             // There can be a gap even before the first sound.
             counted: Some(-delay.max(0)),
             end: Some(-delay.max(0)),
@@ -143,11 +158,13 @@ impl FfmpegReader {
         if !block.samples.is_empty() {
             reader.following.push_back((block, timestamp));
         }
+        if reader.input.is_ogg() {
+            reader.find_beginning()?;
+        }
         if reader.numbering.is_rounded() {
             reader.measure_blocks(-delay)?;
         }
-        let first = reader.find_beginning(-delay)?;
-        reader.pass_over(-first)?;
+        reader.pass_over(-reader.beginning)?;
         Ok(reader)
     }
 
@@ -196,10 +213,8 @@ impl FfmpegReader {
     fn pass_over(&mut self, mut count: i64) -> Result<i64, MediaError> {
         let mut block = PcmBlock::default();
         while count > 0 {
-            if self.ahead.is_empty()
-                && let Some(silence) = &self.silence
-            {
-                count -= self.fall_silent(count.min(silence.frames));
+            if self.ahead.is_empty() && self.silence > 0 {
+                count -= self.fall_silent(count);
                 continue;
             }
             if !self.read(&mut block)? {
@@ -218,17 +233,17 @@ impl FfmpegReader {
 
     /// Decodes the next frames into `block`, and returns their timestamp; `None` at the end.
     fn decode(&mut self, block: &mut PcmBlock) -> Result<Option<i64>, MediaError> {
-        if self.silence.is_none() {
+        if self.silence == 0 {
             if self.following.is_empty() && !self.look_further()? {
                 return Ok(None);
             }
             self.silence = self.silence_before_next()?;
         }
-        if let Some(Silence { frames, timestamp }) = self.silence {
-            let frames = self.fall_silent(frames.min(SILENT_BLOCK));
+        if self.silence > 0 {
+            let frames = self.fall_silent(SILENT_BLOCK);
             block.samples.clear();
             block.samples.resize(frames as usize * self.info.speakers.len(), 0.0);
-            return Ok(Some(timestamp));
+            return Ok(Some(AV_NOPTS_VALUE));
         }
 
         let Some((mut next, timestamp)) = self.following.pop_front() else { return Ok(None) };
@@ -249,12 +264,15 @@ impl FfmpegReader {
         Ok(Some(timestamp))
     }
 
-    /// Decodes another block to see what follows, and says whether there is one.
+    /// Decodes at least another block to see what follows, and says whether there is one.
     fn look_further(&mut self) -> Result<bool, MediaError> {
         let mut block = std::mem::take(&mut self.spare);
-        let timestamp = self.decode_block(&mut block)?;
-        self.following.extend(timestamp.map(|timestamp| (block, timestamp)));
-        Ok(timestamp.is_some())
+        let Some(timestamp) = self.decode_block(&mut block)? else { return Ok(false) };
+        self.following.push_back((block, timestamp));
+        if self.input.is_ogg() {
+            self.date_newest()?;
+        }
+        Ok(true)
     }
 
     /// How many frames are only there to fill up the block from the frame `first` to before `end`, should it be the last.
@@ -317,10 +335,14 @@ impl FfmpegReader {
     fn land(&mut self, from: i64, target: u64, way: Way) -> Result<Option<Landing>, MediaError> {
         self.ahead.clear();
         self.following.clear();
-        (self.silence, self.silent) = (None, 0);
+        (self.silence, self.silent, self.page) = (0, 0, None);
         // As when the media was opened: what begins later than it should has a gap before it.
-        (self.counted, self.end) = if from <= 0 { (Some(0), Some(0)) } else { (None, None) };
-        let timestamp = self.numbering.timestamp_of(from);
+        let beginning = if self.input.is_ogg() { self.beginning } else { 0 };
+        (self.counted, self.end) = if from <= 0 { (Some(beginning), Some(beginning)) } else { (None, None) };
+        let timestamp = match self.input.beginning() {
+            Some(beginning) if from <= 0 && self.input.is_ogg() => beginning,
+            _ => self.numbering.timestamp_of(from),
+        };
         let is_estimated = match way {
             Way::Seek => self.input.seek(timestamp).map(|()| false)?,
             Way::SeekNear => self.input.seek_near(timestamp)?,
@@ -471,12 +493,11 @@ fn length(input: &Input, numbering: &Numbering, sample_rate: u32) -> Length {
             .map_or(Length::Unknown, |seconds| Length::Estimated((seconds * f64::from(sample_rate)).round() as u64));
     }
     let mut frames = numbering.frames_in(stream.duration);
-    // For Opus in Ogg, FFmpeg counts the encoder's delay in, unlike for anything else, and all that was before the media begins.
+    // For Opus in Ogg, FFmpeg counts the encoder's delay in, unlike for anything else.
     if input.is_ogg() && input.codec() == "opus" {
         // SAFETY: an open stream has codec parameters.
         let delay = unsafe { (*stream.codecpar).initial_padding };
-        let before = numbering.frames_in(stream.start_time.max(0));
-        frames = frames.saturating_sub(u64::try_from(delay).unwrap_or(0) + before);
+        frames = frames.saturating_sub(u64::try_from(delay).unwrap_or(0));
     }
     if is_from_size || numbering.is_rounded() { Length::Estimated(frames) } else { Length::Exact(frames) }
 }
