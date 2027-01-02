@@ -20,6 +20,9 @@ const OPENING: u64 = 32 * 1024;
 /// How many packets in a row have to be where they should, to tell them from bytes that only look like one.
 const FEW: u64 = 4;
 
+/// By how many packets what a media states can be fewer than it has: an encoder's delay and padding are not counted.
+const UNCOUNTED: u64 = 4;
+
 /// The longest beginning of a packet that is compared.
 const LONGEST_MASK: usize = 5;
 
@@ -46,16 +49,16 @@ pub(crate) struct Steady {
     is_confirmed: bool,
 }
 
-/// The bits in the beginning of a packet that state its size, without one for the padding, and how many bytes that is. `None` for a
-/// codec that gives every packet the size it needs, or is not known to do anything else.
+/// The bits in the beginning of a packet that state its size and how long it is, without one for the padding, and how many bytes that
+/// is. `None` for a codec that gives every packet the size it needs, or is not known to do anything else.
 fn size_bits(codec: &str) -> Option<(&'static [u8], u64)> {
     Some(match codec {
         // The layer, the bit rate, and the sample rate.
         "mp2" | "mp3" => (&[0xff, 0xfe, 0xfc], 1),
         // The sample rate and the bit rate, after a checksum.
         "ac3" => (&[0xff, 0xff, 0, 0, 0xfe], 2),
-        // The size itself.
-        "eac3" => (&[0xff, 0xff, 0xff, 0xff], 0),
+        // The size itself, the sample rate, and the number of blocks.
+        "eac3" => (&[0xff, 0xff, 0xff, 0xff, 0xf0], 0),
         // The bit rate. Silence can have another one.
         "amr_nb" | "amr_wb" => (&[0xfb], 0),
         _ => return None,
@@ -131,8 +134,8 @@ impl Steady {
         if input.is_near(self.stretch(number).start, timestamp) {
             return Ok(Some(self));
         }
-        let checks = match self.stated(input) {
-            // A media that has as many packets as it says, and the last ones where they should be, has none of another size.
+        let stated = self.stated(input);
+        let checks = match stated {
             Some(stated) => vec![stated * 99 / 100],
             None => (1..4).map(|quarter| self.count(input.size()) * quarter / 4).collect(),
         };
@@ -141,6 +144,12 @@ impl Steady {
                 if self.look_for(*check, input)?.is_none() {
                     return Ok(None);
                 }
+            }
+            // A media that ends where as many packets do as it says has none of another size. If it goes on, some were larger.
+            if let Some(stated) = stated
+                && self.look_for(stated + UNCOUNTED, input)?.is_some()
+            {
+                return Ok(None);
             }
             self.is_confirmed = true;
         }

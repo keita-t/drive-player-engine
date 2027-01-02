@@ -465,15 +465,17 @@ mod tests {
         }
     }
 
+    /// What a packet of AC-3 or E-AC-3 ends with, for everything after its first two bytes.
+    fn checksum(bytes: &[u8]) -> u16 {
+        bytes.iter().fold(0_u16, |sum, byte| {
+            let sum = sum ^ u16::from(*byte) << 8;
+            (0..8).fold(sum, |sum, _| sum << 1 ^ if sum & 0x8000 == 0 { 0 } else { 0x8005 })
+        })
+    }
+
     /// At this rate the sizes of AC-3 alternate, and FFmpeg adds up durations that it has rounded.
     #[test]
     fn a_calculated_place_has_the_right_time_where_ffmpeg_does_not_know_it() {
-        let checksum = |bytes: &[u8]| {
-            bytes.iter().fold(0_u16, |sum, byte| {
-                let sum = sum ^ u16::from(*byte) << 8;
-                (0..8).fold(sum, |sum, _| sum << 1 ^ if sum & 0x8000 == 0 { 0 } else { 0x8005 })
-            })
-        };
         let sound = packets(&fixture("bare.ac3"));
         // In units of two bytes.
         let ends = |number: usize| number * 192_000 * 1_536 / (16 * 44_100);
@@ -541,6 +543,50 @@ mod tests {
         leads_to_the_right_packets(&bytes);
     }
 
+    /// As [`counted`], at 48 kHz, where packets do not need padding.
+    fn counted_at_48_khz(sound: &[Vec<u8>]) -> Vec<u8> {
+        let mut head = packet_at_48_khz(0xa4, 480);
+        head[21..25].copy_from_slice(b"Info");
+        head[28] = 3;
+        head[29..33].copy_from_slice(&(sound.len() as u32).to_be_bytes());
+        head[33..37].copy_from_slice(&(480 + sound.concat().len() as u32).to_be_bytes());
+        [head, sound.concat()].concat()
+    }
+
+    fn packet_at_48_khz(bit_rate: u8, size: usize) -> Vec<u8> {
+        [&[0xff, 0xfb, bit_rate, 0xc4][..], &vec![0; size - 4]].concat()
+    }
+
+    #[test]
+    fn a_stated_number_of_packets_shows_that_others_add_up() {
+        let plain = packet_at_48_khz(0xa4, 480);
+        // In place of 60 of them, where nobody looks: twice as many that are half as large, or half as many that are twice as large.
+        for (other, count) in [(packet_at_48_khz(0x54, 240), 120), (packet_at_48_khz(0xe4, 960), 30)] {
+            let sound = [vec![plain.clone(); 1_100], vec![other; count], vec![plain.clone(); 840]].concat();
+            leads_to_the_right_packets(&counted_at_48_khz(&sound));
+        }
+        let bytes = counted_at_48_khz(&vec![plain; 2_000]);
+        assert_eq!((stated(&bytes), measured(&bytes, 0.03)), (Seeking::Direct, Seeking::Direct));
+        // Nor is something else at the end taken for more of them.
+        let bytes = [bytes, vec![0x55; 50_000]].concat();
+        assert_eq!((stated(&bytes), measured(&bytes, 0.03)), (Seeking::Direct, Seeking::Direct));
+    }
+
+    #[test]
+    fn packets_of_the_same_size_can_be_of_another_length() {
+        let (_, mut sound) = bare("bare.eac3", None, 2_000);
+        for packet in &mut sound[900..1_100] {
+            // Three blocks, and not six.
+            packet[4] = packet[4] & !0x30 | 0x20;
+            let sum = checksum(&packet[2..766]);
+            packet[766..].copy_from_slice(&sum.to_be_bytes());
+        }
+        let bytes = sound.concat();
+        let all = packets(&bytes);
+        assert_eq!(all[1_000].timestamp - all[999].timestamp, 1_440);
+        leads_to_the_right_packets(&bytes);
+    }
+
     #[test]
     fn something_else_at_the_end_is_not_looked_for_everywhere() {
         let (_, sound) = bare("bare.mp3", Some(160_000), 2_000);
@@ -592,15 +638,20 @@ mod tests {
         let (_, sound) = bare("bare.mp3", Some(160_000), 2_000);
         for (count, expected) in [
             (2_000, Seeking::Direct),
-            // The one that states it is counted too, of which FFmpeg takes off what is not heard. Or there is a picture at the end.
+            // The one that states it is counted too, of which FFmpeg takes off what is not heard.
             (2_002, Seeking::Direct),
-            (1_800, Seeking::Direct),
             // Others are smaller, or larger.
             (2_400, READ_THROUGH),
             (1_000, READ_THROUGH),
         ] {
             let bytes = counted(count, &sound);
             assert_eq!((stated(&bytes), measured(&bytes, 0.03)), (expected, expected), "{count}");
+            leads_to_the_right_packets(&bytes);
+        }
+        // It may go on with something else, such as a picture. If it does with more packets, that is seen by the first seek.
+        for (rest, expected) in [(vec![0x55; 50_000], Seeking::Direct), (sound[..100].concat(), READ_THROUGH)] {
+            let bytes = [counted(2_000, &sound), rest].concat();
+            assert_eq!((stated(&bytes), measured(&bytes, 0.06)), (Seeking::Direct, expected));
             leads_to_the_right_packets(&bytes);
         }
     }
