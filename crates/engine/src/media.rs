@@ -215,12 +215,19 @@ pub trait AudioReader: Send {
     /// As [`seek`](Self::seek), but if that had to read everything before `frame`, it may lead to some other frame close to it, and
     /// say that it is `frame`.
     ///
-    /// Frames are counted on from there. Until something else is sought, the numbers of what was read since then stand for the same
-    /// frames whenever they are sought like this again: nothing is skipped or heard twice when the output has to begin anew.
-    /// How far they are off shows at the end of the media, if it has stated how long it is. From then on they count as what
-    /// they should have been.
+    /// Frames are counted on from there, as if it were right, until something is sought again. What a reader learns in the meantime
+    /// about how far off that is, it may use for the next seek, and not before.
     fn seek_near(&mut self, frame: u64) -> Result<Landing, MediaError> {
         Ok(Landing { frame: self.seek(frame)?, is_estimated: false })
+    }
+
+    /// Goes back to a frame that was read since the last seek, or to the next one, by the number it had then. Returns that, or the
+    /// number of frames up to the end if that comes before it.
+    ///
+    /// This is how playback goes on when the output has to begin anew, with nothing skipped or heard twice. A reader whose numbers
+    /// can be estimates has to tell it from a seek: to that the same number may mean another frame by now.
+    fn resume(&mut self, frame: u64) -> Result<u64, MediaError> {
+        self.seek(frame)
     }
 
     /// Replaces `block` by the next frames, one or more of them, and says so with `true`; `false` at the end.

@@ -77,7 +77,7 @@ pub(crate) struct TestMedia {
 }
 
 /// So much is read at once at the beginning of a media.
-const CLOSE: u64 = 800;
+pub(crate) const CLOSE: u64 = 800;
 
 impl TestMedia {
     pub fn new(number: u64, frames: u64) -> Self {
@@ -237,12 +237,20 @@ impl AudioReader for TestReader {
 
     fn seek_near(&mut self, frame: u64) -> Result<Landing, MediaError> {
         let misled = self.media.misled.filter(|_| !self.is_settled && (self.is_estimated || frame > self.read));
-        let Some(misled) = misled else {
+        // Nothing leads to before the first frame.
+        let Some((misled, led)) = misled.and_then(|misled| Some((misled, frame.checked_add_signed(misled)?))) else {
             return Ok(Landing { frame: self.seek(frame)?, is_estimated: false });
         };
-        let at = self.seek(frame.saturating_add_signed(misled))?;
+        let at = self.seek(led)?;
         self.is_estimated = true;
         Ok(Landing { frame: at.saturating_add_signed(-misled), is_estimated: true })
+    }
+
+    fn resume(&mut self, frame: u64) -> Result<u64, MediaError> {
+        let Some(misled) = self.media.misled.filter(|_| self.is_estimated) else { return self.seek(frame) };
+        let at = self.seek(frame.saturating_add_signed(misled))?;
+        self.is_estimated = true;
+        Ok(at.saturating_add_signed(-misled))
     }
 
     fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
