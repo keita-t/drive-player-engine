@@ -404,6 +404,34 @@ mod tests {
         }
     }
 
+    /// To go to the beginning a Matroska file is opened anew. What was learned about it until then still holds.
+    #[test]
+    fn what_was_found_is_kept_at_the_beginning() {
+        // An index that FFmpeg finds only when it looks for one, and none at all, where everything was read.
+        for (matroska, read) in [
+            (Matroska { listed: Listed::List, ..Matroska::default() }, 0),
+            (Matroska { indexed: |_| false, ..Matroska::default() }, 290),
+        ] {
+            let bytes = matroska.bytes();
+            let all = packets(&bytes);
+            let watched = Watched::new(&bytes);
+            let mut input = begun(&watched);
+            assert_eq!(seeking(&input), READ_THROUGH);
+            (0..read).for_each(|_| drop(next(&mut input).unwrap()));
+            for target in [200_000, 0] {
+                input.seek(target).unwrap();
+                assert_eq!(seeking(&input), Seeking::Direct, "after a seek to {target}");
+            }
+            next(&mut input).unwrap();
+            watched.read.lock().unwrap().clear();
+            input.seek(all[280].timestamp).unwrap();
+            let found = std::iter::from_fn(|| next(&mut input)).find(|packet| packet.timestamp >= all[280].timestamp);
+            assert_eq!(found.map(|packet| packet.position), Some(all[280].position));
+            let read: u64 = watched.read.lock().unwrap().iter().map(|(start, end)| end - start).sum();
+            assert!(read < bytes.len() as u64 / 3, "{read} of {}", bytes.len());
+        }
+    }
+
     #[test]
     fn an_index_that_was_cut_off_is_none() {
         let bytes = Matroska::default().bytes();

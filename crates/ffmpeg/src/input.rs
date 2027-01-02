@@ -226,8 +226,8 @@ pub(crate) struct Input {
     /// How that packet begins, and how long it is.
     first: [u8; 4],
     duration: i64,
-    /// The places that a Matroska file lists, if they are all over the audio. FFmpeg has them among those of all that it reads, and
-    /// whenever there are too many it gives up every other one.
+    /// Places all over the audio of a Matroska file, once there are any: those that the file lists, or if it does not, those of what
+    /// was read when that was all of it. FFmpeg has them as well, and whenever it knows too many it gives up every other one.
     index: Vec<AVIndexEntry>,
     /// Tells where the packets are, if that can be calculated.
     steady: Option<Steady>,
@@ -397,7 +397,7 @@ impl Input {
         })
     }
 
-    /// Whether it is known from the file where places all over the audio are, so that there is one close before any other.
+    /// Whether places all over the audio are known, so that there is one close before any other.
     pub fn is_indexed(&self) -> bool {
         !self.index.is_empty()
     }
@@ -650,7 +650,10 @@ impl Input {
         if self.container() == "caf" && timestamp < 0 || self.is_matroska() && timestamp == beginning {
             // SAFETY: the cursor lives as long as `self`, and FFmpeg uses it only during the calls to it.
             let (bytes, size) = unsafe { ((*self.cursor).bytes.clone(), (*self.cursor).size) };
-            *self = Self::open(bytes, size)?;
+            let mut again = Self::open(bytes, size)?;
+            // It is the same file, of which more may be known by now than when it was opened.
+            again.index = std::mem::take(&mut self.index);
+            *self = again;
             return Ok(());
         }
         if self.container() == "ogg" {
