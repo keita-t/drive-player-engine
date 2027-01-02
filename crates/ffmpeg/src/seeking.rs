@@ -4,40 +4,26 @@ use drive_player_engine::Seeking;
 
 use crate::input::Input;
 
-/// How many seconds a cluster of a Matroska file can last: the times in it are numbers of milliseconds of 16 bits. An index that
-/// has all clusters has no longer gaps.
-const LONGEST_CLUSTER: f64 = 33.0;
-
 /// What a seek in `input`, which was just opened, has to read: that follows from what FFmpeg's demuxers do.
 ///
-/// Most either have a table of all packets by now (MP4, CAF), or packets of one size (PCM). Those of formats without a
-/// container have neither, and FFmpeg says so.
+/// Most either have a table of all packets by now (MP4, CAF), or packets of one size (PCM). Formats without a container have no
+/// table, and FFmpeg says so. Whether their packets are of one size follows from the first ones, one of which has to be read by now.
 pub(crate) fn seeking(input: &Input) -> Seeking {
     match input.container().as_str() {
         _ if input.is_matroska() => {
-            if is_indexed(input) {
+            if input.is_indexed() {
                 Seeking::Direct
             } else {
                 Seeking::ReadThrough
             }
         }
+        _ if input.is_steady() => Seeking::Direct,
         // A seek table of FLAC makes no difference: FFmpeg uses it only for seeks that do not have to be exact.
         "ogg" | "flac" => Seeking::Search,
         "wav" if !matches!(input.codec().as_str(), "mp2" | "mp3" | "ac3" | "dts") => Seeking::Direct,
         _ if input.has_generic_index() => Seeking::ReadThrough,
         _ => Seeking::Direct,
     }
-}
-
-/// Whether FFmpeg knows places all over the audio by now, so that there is one close before any other.
-fn is_indexed(input: &Input) -> bool {
-    let places = input.places();
-    let Some(first) = places.first() else { return false };
-    let Some(length) = input.seconds(*first) else { return false };
-    let end = first + length;
-    let next = places[1..].iter().chain([&end]);
-    let longest = (length / 2.0).min(LONGEST_CLUSTER);
-    places.iter().zip(next).all(|(place, next)| next - place <= longest)
 }
 
 #[cfg(test)]
@@ -49,7 +35,7 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
-    use drive_player_engine::ByteSource;
+    use drive_player_engine::{ByteSource, MediaError};
     use ffmpeg_sys::*;
 
     use super::*;
@@ -57,13 +43,20 @@ mod tests {
     /// Bytes that keep track of which of them are read.
     struct Watched {
         bytes: Vec<u8>,
+        /// How many a read gives at most.
+        most: usize,
         /// The stretches that were read, one after the other: where each begins and ends.
         read: Mutex<Vec<(u64, u64)>>,
     }
 
     impl Watched {
         fn new(bytes: &[u8]) -> Arc<Self> {
-            Arc::new(Self { bytes: bytes.to_vec(), read: Mutex::default() })
+            Arc::new(Self { bytes: bytes.to_vec(), most: usize::MAX, read: Mutex::default() })
+        }
+
+        /// So few at once that hardly more is read than is needed.
+        fn closely(bytes: &[u8]) -> Arc<Self> {
+            Arc::new(Self { bytes: bytes.to_vec(), most: 64, read: Mutex::default() })
         }
     }
 
@@ -73,8 +66,7 @@ mod tests {
         }
 
         fn read_at(&self, position: u64, buffer: &mut [u8]) -> io::Result<usize> {
-            // So few that hardly more is read than is needed.
-            let count = buffer.len().min(self.bytes.len() - position as usize).min(64);
+            let count = buffer.len().min(self.bytes.len() - position as usize).min(self.most);
             buffer[..count].copy_from_slice(&self.bytes[position as usize..][..count]);
             let (mut read, end) = (self.read.lock().unwrap(), position + count as u64);
             match read.last_mut() {
@@ -111,34 +103,58 @@ mod tests {
         std::iter::from_fn(|| next(&mut input)).collect()
     }
 
+    /// The media in `bytes`, of which the first packet was read, as it always is before anything else is done.
+    fn begun(bytes: &Arc<Watched>) -> Input {
+        let mut input = Input::open_as_large(bytes.clone(), bytes.bytes.len() as u64).unwrap();
+        next(&mut input).unwrap();
+        input
+    }
+
     /// What is said about the media in `bytes`.
     fn stated(bytes: &[u8]) -> Seeking {
-        seeking(&Input::open_as_large(Watched::new(bytes), bytes.len() as u64).unwrap())
+        seeking(&begun(&Watched::new(bytes)))
     }
 
     /// What it turns out to take at worst to get to a place in it, if up to `near` of all its bytes are few.
     fn measured(bytes: &[u8], near: f64) -> Seeking {
         let timestamps: Vec<_> = packets(bytes).iter().map(|packet| packet.timestamp).collect();
         let timestamps: Vec<_> = timestamps.into_iter().filter(|timestamp| *timestamp != AV_NOPTS_VALUE).collect();
-        let (mut most, mut returns) = (0_u64, usize::MAX);
+        let (mut most, mut returns) = (0, usize::MAX);
         for percent in [35, 55, 75, 95] {
-            let watched = Watched::new(bytes);
-            let mut input = Input::open_as_large(watched.clone(), bytes.len() as u64).unwrap();
+            let watched = Watched::closely(bytes);
+            let mut input = begun(&watched);
             watched.read.lock().unwrap().clear();
             let target = timestamps[timestamps.len() * percent / 100];
             input.seek(target).unwrap();
             while next(&mut input).is_some_and(|packet| packet.timestamp < target) {}
 
             let read = watched.read.lock().unwrap();
-            most = most.max(read.iter().map(|(start, end)| end - start).sum());
+            // What was just read does not have to be read again, other than here.
+            let mut needed = vec![false; bytes.len()];
+            read.iter().for_each(|(start, end)| needed[*start as usize..*end as usize].fill(true));
+            most = most.max(needed.iter().filter(|needed| **needed).count());
             // A search always goes back again and again, and reading through only once in most cases.
             let far = bytes.len() as u64 / 20;
-            returns = returns.min(read.windows(2).filter(|stretches| stretches[1].0 + far < stretches[0].1).count());
+            returns = returns.min(read.windows(2).filter(|stretches| stretches[1].0 + far < stretches[0].0).count());
         }
         match returns {
             0 | 1 if (most as f64) < near * bytes.len() as f64 => Seeking::Direct,
             0 | 1 => Seeking::ReadThrough,
             _ => Seeking::Search,
+        }
+    }
+
+    /// Seeks to places all over the media in `bytes`, each time as if nothing but its beginning had been read.
+    fn leads_to_the_right_packets(bytes: &[u8]) {
+        let all = packets(bytes);
+        for target in (0..20).map(|part| &all[all.len() * part / 20]).chain(all.last()) {
+            let mut input = begun(&Watched::new(bytes));
+            input.seek(target.timestamp).unwrap();
+            // FFmpeg does not always tell when the last packet is played. And a place that was borrowed from something else can be
+            // behind that.
+            let Some(first) = next(&mut input).filter(|first| first.timestamp != AV_NOPTS_VALUE) else { continue };
+            let same = all.iter().find(|packet| packet.position == first.position);
+            assert_eq!(same.map(|packet| packet.timestamp), Some(first.timestamp), "to {}", target.timestamp);
         }
     }
 
@@ -188,6 +204,8 @@ mod tests {
         before: usize,
         /// What the list at the beginning says.
         listed: Listed,
+        /// Whether there is a video as well, and the index is only one of that.
+        is_beside_video: bool,
     }
 
     enum Listed {
@@ -203,7 +221,7 @@ mod tests {
 
     impl Default for Matroska {
         fn default() -> Self {
-            Self { indexed: |_| true, late: 0, before: 0, listed: Listed::Index }
+            Self { indexed: |_| true, late: 0, before: 0, listed: Listed::Index, is_beside_video: false }
         }
     }
 
@@ -220,14 +238,23 @@ mod tests {
                     )
                 });
                 let time = element(0xe7, &(number as u32 * 5_000).to_be_bytes());
-                element(CLUSTER, &[time, blocks.collect::<Vec<_>>().concat()].concat())
+                let picture = if self.is_beside_video {
+                    element(0xa3, &[&[0x82, 0, 0, 0x80], &sound[0][..]].concat())
+                } else {
+                    vec![]
+                };
+                element(CLUSTER, &[time, picture, blocks.collect::<Vec<_>>().concat()].concat())
             };
             let clusters: Vec<_> = (0..60).map(cluster).collect();
             // From where the first one is.
             let index = |sound: usize| {
                 let point = |number: &usize| {
                     let place = sound + clusters[..*number].iter().map(Vec::len).sum::<usize>();
-                    let place = [element(0xf7, &[1]), element(0xf1, &(place as u32).to_be_bytes())].concat();
+                    let place = [
+                        element(0xf7, &[1 + u8::from(self.is_beside_video)]),
+                        element(0xf1, &(place as u32).to_be_bytes()),
+                    ]
+                    .concat();
                     let time = element(0xb3, &(*number as u32 * 5_000 + self.late).to_be_bytes());
                     element(0xbb, &[time, element(0xb7, &place)].concat())
                 };
@@ -238,10 +265,13 @@ mod tests {
             let length = element(0x4489, &300_000_f64.to_be_bytes());
             let track = [element(0xd7, &[1]), element(0x83, &[2]), element(0x86, b"A_AC3")].concat();
             let track = [track, element(0xe1, &element(0xb5, &48_000_f64.to_be_bytes()))].concat();
+            let size = element(0xe0, &[element(0xb0, &[64]), element(0xba, &[64])].concat());
+            let video = [element(0xd7, &[2]), element(0x83, &[1]), element(0x86, b"V_VP8"), size].concat();
+            let video = if self.is_beside_video { element(0xae, &video) } else { vec![] };
             let description = [
                 element(INFO, &length),
                 element(0xec, &vec![0; self.before]),
-                element(0x1654_ae6b, &element(0xae, &track)),
+                element(0x1654_ae6b, &[element(0xae, &track), video].concat()),
             ]
             .concat();
             let sound = clusters.concat();
@@ -352,27 +382,273 @@ mod tests {
     }
 
     #[test]
-    fn an_index_of_something_else_does_not_help() {
-        for file in ["mka-two.mka", "mka-late.mka"] {
-            let mut bytes = fixture(file);
-            assert_eq!(stated(&bytes), Seeking::Direct, "{file}");
-            // As next to a video, which is all that is indexed then.
-            replace(&mut bytes, &[0xf7, 0x81, 1, 0xf1], &[0xf7, 0x81, 2, 0xf1]);
-            assert_eq!((stated(&bytes), measured(&bytes, 0.9)), (Seeking::ReadThrough, Seeking::ReadThrough), "{file}");
+    fn an_index_of_what_is_played_at_the_same_time_helps_as_well() {
+        let mut bytes = fixture("mka-two.mka");
+        for (from, to) in [(1, 2), (2, 1)] {
+            replace(&mut bytes, &[0xf7, 0x81, from, 0xf1], &[0xf7, 0x81, to, 0xf1]);
+            assert_eq!((stated(&bytes), measured(&bytes, 0.9)), (Seeking::Direct, Seeking::Direct), "{to}");
+            leads_to_the_right_packets(&bytes);
         }
     }
 
     #[test]
-    fn it_is_the_index_of_the_track_that_is_played() {
-        let mut bytes = fixture("mka-two.mka");
-        // Of its two tracks the second one is now played by default. The first has a flag for that in place of one without effect.
-        let tracks = &mut bytes[..600];
-        replace(tracks, &[0x88, 0x81, 0], &[0x88, 0x81, 1]);
-        replace(&mut tracks[..400], &[0x9c, 0x81, 0], &[0x88, 0x81, 0]);
-        assert_eq!(Input::open(Watched::new(&bytes), bytes.len() as u64).unwrap().stream().index, 1);
-        for (from, to, expected) in [(1, 2, Seeking::Direct), (2, 1, Seeking::ReadThrough)] {
-            replace(&mut bytes, &[0xf7, 0x81, from, 0xf1], &[0xf7, 0x81, to, 0xf1]);
-            assert_eq!((stated(&bytes), measured(&bytes, 0.9)), (expected, expected));
+    fn the_index_of_a_video_helps_if_it_has_places_all_over_the_file() {
+        let beside = |indexed| Matroska { indexed, is_beside_video: true, ..Matroska::default() };
+        assert_eq!(said_of(beside(|_| true)), Seeking::Direct);
+        assert_eq!(said_of(beside(|cluster| cluster < 30)), Seeking::ReadThrough);
+        let mut bytes = beside(|_| true).bytes();
+        leads_to_the_right_packets(&bytes);
+        // But not the index of something that is not there.
+        replace(&mut bytes, &element(0xf7, &[2]), &element(0xf7, &[3]));
+        assert_eq!((stated(&bytes), measured(&bytes, 0.13)), (Seeking::ReadThrough, Seeking::ReadThrough));
+    }
+
+    /// What a file without a container begins with, and `count` packets as in it. `bits` is how many there are in a second where the
+    /// packets have to be padded for that, as an encoder does it.
+    fn bare(file: &str, bits: Option<usize>, count: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let bytes = fixture(file);
+        let packets = packets(&bytes);
+        let ends = |number: usize| number * bits.unwrap_or(0) * 1_152 / (8 * 44_100);
+        let packet = |number: usize| {
+            let mut packet = packets[number % packets.len()].bytes.clone();
+            if bits.is_some() {
+                let size = ends(number + 1) - ends(number);
+                packet.resize(size, 0);
+                packet[2] = packet[2] & !2 | u8::from(size > ends(1)) << 1;
+            }
+            packet
+        };
+        (bytes[..packets[0].position as usize].to_vec(), (0..count).map(packet).collect())
+    }
+
+    /// The formats without a container, each with the bits that need padding, and a packet of another size.
+    fn all_bare() -> Vec<(&'static str, Option<usize>, Vec<u8>)> {
+        let smaller = |file, at: usize, change: u8, size: usize| {
+            let mut packet = packets(&fixture(file))[0].bytes.clone();
+            packet[at] ^= change;
+            packet.truncate(size);
+            packet
+        };
+        vec![
+            ("bare.mp3", Some(160_000), [&[0xff, 0xfb, 0x90, 0x44][..], &[0; 413]].concat()),
+            ("bare.mp2", Some(256_000), smaller("bare.mp2", 2, 0xc0 ^ 0xb0, 731)),
+            ("bare.ac3", None, smaller("bare.ac3", 4, 0x14 ^ 0x12, 640)),
+            ("bare.eac3", None, smaller("bare.eac3", 3, 0x7f ^ 0x3f, 640)),
+            ("bare.amr", None, [&[4][..], &[0; 12]].concat()),
+            ("bare.awb", None, [&[4][..], &[0; 17]].concat()),
+        ]
+    }
+
+    #[test]
+    fn where_packets_of_one_size_are_is_calculated() {
+        for (file, bits, _) in all_bare() {
+            let (head, sound) = bare(file, bits, 2_000);
+            let bytes = [head, sound.concat()].concat();
+            assert_eq!((stated(&bytes), measured(&bytes, 0.03)), (Seeking::Direct, Seeking::Direct), "{file}");
+            leads_to_the_right_packets(&bytes);
+            for target in packets(&bytes).iter().step_by(71) {
+                let mut input = begun(&Watched::new(&bytes));
+                input.seek(target.timestamp).unwrap();
+                assert_eq!(next(&mut input).unwrap().position, target.position, "{file}");
+            }
+        }
+    }
+
+    /// At this rate the sizes of AC-3 alternate, and FFmpeg adds up durations that it has rounded.
+    #[test]
+    fn a_calculated_place_has_the_right_time_where_ffmpeg_does_not_know_it() {
+        let checksum = |bytes: &[u8]| {
+            bytes.iter().fold(0_u16, |sum, byte| {
+                let sum = sum ^ u16::from(*byte) << 8;
+                (0..8).fold(sum, |sum, _| sum << 1 ^ if sum & 0x8000 == 0 { 0 } else { 0x8005 })
+            })
+        };
+        let sound = packets(&fixture("bare.ac3"));
+        // In units of two bytes.
+        let ends = |number: usize| number * 192_000 * 1_536 / (16 * 44_100);
+        let packet = |number: usize| {
+            let mut packet = sound[number % sound.len()].bytes.clone();
+            let size = ends(number + 1) - ends(number);
+            packet.resize(2 * size, 0);
+            packet[4] = 1 << 6 | 20 | u8::from(size > ends(1));
+            let end = packet.len() - 2;
+            let sum = checksum(&packet[2..end]);
+            packet[end..].copy_from_slice(&sum.to_be_bytes());
+            packet
+        };
+        let bytes = (0..3_000).map(packet).collect::<Vec<_>>().concat();
+        assert_eq!((stated(&bytes), measured(&bytes, 0.03)), (Seeking::Direct, Seeking::Direct));
+        for number in [500_usize, 1_500, 2_900] {
+            let timestamp = (number as f64 * 1_536.0 * 90_000.0 / 44_100.0).round() as i64;
+            let mut input = begun(&Watched::new(&bytes));
+            input.seek(timestamp).unwrap();
+            let found = next(&mut input).unwrap();
+            assert_eq!((found.position, found.timestamp), (2 * ends(number) as i64, timestamp));
+        }
+    }
+
+    #[test]
+    fn nothing_is_looked_for_where_there_is_a_table() {
+        for file in ["amr.3gp", "mp4-eac3.mp4", "mka-ac3.mka"] {
+            let bytes = fixture(file);
+            let watched = Watched::closely(&bytes);
+            let mut input = Input::open_as_large(watched.clone(), bytes.len() as u64).unwrap();
+            watched.read.lock().unwrap().clear();
+            let first = next(&mut input).unwrap();
+            let read: u64 = watched.read.lock().unwrap().iter().map(|(start, end)| end - start).sum();
+            assert!(!input.is_steady() && read < 2 * first.bytes.len() as u64, "{file}: {read}");
+        }
+    }
+
+    #[test]
+    fn packets_of_another_size_are_noticed() {
+        for (file, bits, other) in all_bare() {
+            let (head, sound) = bare(file, bits, 500);
+            for at in [1, 150, 300, 450] {
+                // One of them, and nothing else from there on.
+                let one = [&head, &sound[..at].concat()[..], &other, &sound[at..].concat()].concat();
+                let many = [&head, &sound[..at].concat()[..], &other.repeat(500 - at)].concat();
+                for bytes in [one, many] {
+                    assert!(packets(&bytes).len() >= 500, "{file}");
+                    leads_to_the_right_packets(&bytes);
+                    if at == 1 {
+                        assert_eq!(stated(&bytes), Seeking::ReadThrough, "{file}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packets_of_another_size_are_noticed_though_they_add_up() {
+        let other = all_bare().into_iter().find(|(file, ..)| *file == "bare.ac3").unwrap().2;
+        let (_, sound) = bare("bare.ac3", None, 2_000);
+        // Six of them are as large as five others. So all that follow are where they would be without them, but are others.
+        assert_eq!(6 * other.len(), 5 * sound[0].len());
+        let bytes = [sound[..800].concat(), other.repeat(480), sound[1_200..].concat()].concat();
+        assert_eq!(packets(&bytes).len(), 2_080);
+        leads_to_the_right_packets(&bytes);
+    }
+
+    #[test]
+    fn something_else_at_the_end_is_not_looked_for_everywhere() {
+        let (_, sound) = bare("bare.mp3", Some(160_000), 2_000);
+        let size = sound.concat().len();
+        let bytes = [sound.concat(), vec![0x55; size / 10]].concat();
+        let all = packets(&bytes);
+        let (first, last) = (&all[0], &all[1_999]);
+        for target in [1_990, 1_999, 2_100, 2_190] {
+            let watched = Watched::closely(&bytes);
+            let mut input = begun(&watched);
+            watched.read.lock().unwrap().clear();
+            let timestamp = first.timestamp + (last.timestamp - first.timestamp) / 1_999 * target;
+            input.seek(timestamp).unwrap();
+            let found = next(&mut input).unwrap();
+            let same = all.iter().find(|packet| packet.position == found.position).unwrap();
+            assert_eq!(same.timestamp, found.timestamp);
+            let read: u64 = watched.read.lock().unwrap().iter().map(|(start, end)| end - start).sum();
+            assert!(read < bytes.len() as u64 * 2 / 5, "{read} of {} for packet {target}", bytes.len());
+        }
+    }
+
+    #[test]
+    fn to_a_damaged_part_it_is_read_from_a_place_before_that() {
+        let (_, sound) = bare("bare.ac3", None, 2_000);
+        let mut bytes = sound.concat();
+        bytes[1_190 * 768..1_210 * 768].fill(0);
+        let watched = Watched::closely(&bytes);
+        let mut input = begun(&watched);
+        watched.read.lock().unwrap().clear();
+        input.seek(1_200 * 2_880).unwrap();
+        // One of the places where it was looked before is in the middle.
+        assert!(next(&mut input).unwrap().timestamp >= 1_000 * 2_880);
+        let read: u64 = watched.read.lock().unwrap().iter().map(|(start, end)| end - start).sum();
+        assert!(read < bytes.len() as u64 / 5, "{read} of {}", bytes.len());
+    }
+
+    /// An MP3 file that states that it has so many packets, with those.
+    fn counted(stated: u32, sound: &[Vec<u8>]) -> Vec<u8> {
+        let mut head = fixture("mp3-cbr-a.mp3")[..542].to_vec();
+        let tag = head.windows(4).position(|bytes| bytes == b"Info").unwrap();
+        head[tag + 8..][..4].copy_from_slice(&stated.to_be_bytes());
+        // FFmpeg does not believe a tag that is wrong about how many bytes there are.
+        head[tag + 12..][..4].copy_from_slice(&(522 + sound.concat().len() as u32).to_be_bytes());
+        [head, sound.concat()].concat()
+    }
+
+    #[test]
+    fn a_stated_number_of_packets_is_compared_with_the_size() {
+        let (_, sound) = bare("bare.mp3", Some(160_000), 2_000);
+        for (count, expected) in [
+            (2_000, Seeking::Direct),
+            // The one that states it is counted too, of which FFmpeg takes off what is not heard. Or there is a picture at the end.
+            (2_002, Seeking::Direct),
+            (1_800, Seeking::Direct),
+            // Others are smaller, or larger.
+            (2_400, Seeking::ReadThrough),
+            (1_000, Seeking::ReadThrough),
+        ] {
+            let bytes = counted(count, &sound);
+            assert_eq!((stated(&bytes), measured(&bytes, 0.03)), (expected, expected), "{count}");
+            leads_to_the_right_packets(&bytes);
+        }
+    }
+
+    #[test]
+    fn hardly_anything_is_read_to_calculate_a_place() {
+        let (_, sound) = bare("bare.mp3", Some(160_000), 2_000);
+        let far = |bytes: &[u8], targets: &[usize]| {
+            let (all, watched) = (packets(bytes), Watched::new(bytes));
+            let mut input = Input::open(watched.clone(), bytes.len() as u64).unwrap();
+            next(&mut input).unwrap();
+            let opened = std::mem::take(&mut *watched.read.lock().unwrap());
+            for target in targets {
+                input.seek(all[*target].timestamp).unwrap();
+                next(&mut input).unwrap();
+            }
+            let read = watched.read.lock().unwrap();
+            (opened, read.iter().filter(|(start, _)| *start > 200_000).count())
+        };
+        // The first time it is looked whether it is right: three times, or only near the end if that is stated.
+        let (stated, unstated) = (counted(2_000, &sound), sound.concat());
+        assert_eq!((far(&stated, &[1_200]).1, far(&unstated, &[1_200]).1), (2, 4));
+        assert_eq!((far(&stated, &[1_200, 1_700]).1, far(&unstated, &[1_200, 1_700]).1), (3, 5));
+        // What is next is read anyway.
+        assert_eq!((far(&stated, &[100]).1, far(&unstated, &[100]).1), (0, 0));
+        // To open the file, nothing is read twice, or that would not be needed next.
+        for bytes in [stated, unstated] {
+            let opened = far(&bytes, &[]).0;
+            let sound = opened.iter().filter(|(start, _)| start + 200 < bytes.len() as u64).collect::<Vec<_>>();
+            assert!(matches!(sound[..], [(0, end)] if *end <= 2 * 64 * 1024), "{opened:?}");
+        }
+    }
+
+    /// Bytes of which those from some place on do not come.
+    struct CutOff(Vec<u8>, u64);
+
+    impl ByteSource for CutOff {
+        fn open(&self) -> io::Result<u64> {
+            Ok(self.0.len() as u64)
+        }
+
+        fn read_at(&self, position: u64, buffer: &mut [u8]) -> io::Result<usize> {
+            let left = self.1.checked_sub(position).filter(|left| *left > 0).ok_or(io::ErrorKind::TimedOut)?;
+            let count = buffer.len().min(left as usize);
+            buffer[..count].copy_from_slice(&self.0[position as usize..][..count]);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn a_failure_to_read_is_no_sign_of_another_size() {
+        let (_, sound) = bare("bare.ac3", None, 2_000);
+        let (bytes, size) = (sound.concat(), 768 * 2_000);
+        let timestamp = packets(&bytes)[1_000].timestamp;
+        for readable in [size / 5, size * 2 / 5, size * 3 / 5] {
+            let mut input = Input::open(Arc::new(CutOff(bytes.clone(), readable)), size).unwrap();
+            next(&mut input).unwrap();
+            let sought = input.seek(timestamp);
+            assert!(matches!(sought, Err(MediaError::Io(_))), "{sought:?} with {readable} bytes");
         }
     }
 
@@ -394,19 +670,21 @@ mod tests {
 
     #[test]
     fn wav_is_not_always_of_blocks_of_one_size() {
-        for (file, format, rate) in [
-            ("bare.mp2", 0x50, 44_100_u32),
-            ("bare.mp3", 0x55, 44_100),
-            ("bare.ac3", 0x2000, 48_000),
-            ("dts.mp4", 0x2001, 48_000),
+        for (file, format, rate, byte_rate, expected) in [
+            ("bare.mp2", 0x50, 44_100_u32, 32_000, Seeking::Direct),
+            ("bare.mp3", 0x55, 44_100, 20_000, Seeking::Direct),
+            ("mp3-vbr-a.mp3", 0x55, 44_100, 20_000, Seeking::ReadThrough),
+            ("bare.ac3", 0x2000, 48_000, 24_000, Seeking::Direct),
+            ("dts.mp4", 0x2001, 48_000, 96_000, Seeking::ReadThrough),
         ] {
             let sound = packets(&fixture(file)).into_iter().map(|packet| packet.bytes).collect::<Vec<_>>().concat();
             let [size, all, rate, byte_rate] =
-                [sound.len() as u32, sound.len() as u32 + 36, rate, 20_000].map(u32::to_le_bytes);
+                [sound.len() as u32, sound.len() as u32 + 36, rate, byte_rate].map(u32::to_le_bytes);
             let [format, channels, block, bits] = [format, 2, 1, 0_u16].map(u16::to_le_bytes);
             let description = [&format[..], &channels, &rate, &byte_rate, &block, &bits].concat();
             let bytes = [b"RIFF", &all[..], b"WAVEfmt ", &[16, 0, 0, 0], &description, b"data", &size, &sound].concat();
-            assert_eq!((stated(&bytes), measured(&bytes, 0.9)), (Seeking::ReadThrough, Seeking::ReadThrough), "{file}");
+            assert_eq!((stated(&bytes), measured(&bytes, 0.9)), (expected, expected), "{file}");
+            leads_to_the_right_packets(&bytes);
         }
     }
 }

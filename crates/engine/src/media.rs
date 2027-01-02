@@ -108,12 +108,16 @@ impl Length {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seeking {
     /// Only what is close to the target, which is no more than about half a minute of the media before it. Where that is can
-    /// be looked up or calculated.
+    /// be looked up or calculated. For the latter, a few other places are read the first time, to see that it is right.
     Direct,
     /// Short stretches from all over the media, one after the other, until the target is found between them. Together they
     /// are a small part of a long media, but each is a read of its own.
     Search,
     /// Everything up to the target. What was read once does not have to be read again: after that, a seek is direct.
+    ///
+    /// Nothing in such a media tells where a moment is, and the engine does not guess. So where the bytes come from afar, a host is
+    /// advised not to offer seeks to what was not read yet, or to show that they take long. They are not refused: how long is too
+    /// long only the host can tell, and a file that is at hand is read in no time.
     ReadThrough,
 }
 

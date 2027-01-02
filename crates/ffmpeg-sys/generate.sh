@@ -22,8 +22,8 @@ functions=(
     # libavformat
     avformat_version avformat_alloc_context avformat_open_input avformat_close_input avformat_free_context
     avformat_find_stream_info av_find_best_stream av_read_frame avformat_seek_file
-    avformat_index_get_entries_count avformat_index_get_entry
-    avio_alloc_context avio_context_free av_demuxer_iterate
+    avformat_index_get_entries_count avformat_index_get_entry avformat_index_get_entry_from_timestamp av_add_index_entry
+    avio_alloc_context avio_context_free avio_read avio_seek av_demuxer_iterate
     # libavcodec
     avcodec_version avcodec_license avcodec_configuration avcodec_get_name
     avcodec_find_decoder avcodec_alloc_context3 avcodec_free_context avcodec_parameters_to_context avcodec_open2

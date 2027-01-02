@@ -28,6 +28,11 @@ pub const AVFMT_FLAG_NOFILLIN: c_int = 0x0010;
 /// Among the flags of an input format: where its packets are is only learned by reading them.
 pub const AVFMT_GENERIC_INDEX: c_int = 0x0100;
 
+/// To [`avformat_index_get_entry_from_timestamp`]: the last place that is not after the timestamp.
+pub const AVSEEK_FLAG_BACKWARD: c_int = 1;
+/// To [`av_add_index_entry`]: decoding can begin there.
+pub const AVINDEX_KEYFRAME: c_int = 1;
+
 /// Among the dispositions of a stream: it is one picture, such as a cover.
 pub const AV_DISPOSITION_ATTACHED_PIC: c_int = 1 << 10;
 
