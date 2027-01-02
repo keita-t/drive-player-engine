@@ -29,7 +29,9 @@ impl FfmpegReader {
         else {
             return Ok(0);
         };
-        if !self.is_gap(stated - end) {
+        // Before the last page of an Ogg file it was already seen that there is one, which may look shorter than it is.
+        let is_gap = |reader: &Self, frames| reader.is_gap(frames) || reader.after_gap == Some(stated) && frames > 0;
+        if !is_gap(self, stated - end) {
             return Ok(0);
         }
 
@@ -60,7 +62,7 @@ impl FfmpegReader {
             _ => stated,
         };
         let frames = first - counted;
-        Ok(if self.is_within(first) && self.is_gap(frames) { frames } else { 0 })
+        Ok(if self.is_within(first) && is_gap(self, frames) { frames } else { 0 })
     }
 
     /// Whether there can be sound at the frame `number`, by what the media says about its length.

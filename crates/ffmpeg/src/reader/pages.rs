@@ -5,6 +5,8 @@
 //!
 //! [`Input`]: crate::input::Input
 
+use std::ops::Range;
+
 use drive_player_engine::{Length, MediaError};
 use ffmpeg_sys::AV_NOPTS_VALUE;
 
@@ -43,22 +45,48 @@ impl FfmpegReader {
         let Some(end) = self.input.end_of_page(page).and_then(|end| self.numbering.frame_at(end)) else {
             return Ok(None);
         };
-        let frames: i64 = self.following.range(index..).map(|(block, _)| self.frames(block)).sum();
-        // It goes on from the page before, by the timestamps or by counting, of which each could be wrong.
-        let (mut stated, mut counted) = (self.end, self.counted);
-        for (block, timestamp) in self.following.range(..index) {
-            let frames = self.frames(block);
-            stated = self.numbering.frame_at(*timestamp).or(stated).map(|first| first + frames);
-            counted = counted.map(|first| first + frames);
+        let frames = self.frames_in(index..self.following.len());
+        let last = self.frames_in(self.following.len() - 1..self.following.len());
+        // That is if nothing of it is only padding.
+        let begin = end - frames;
+
+        let expected = self.ends_before(index);
+        let padding = |expected: &i64| expected - begin;
+        // An encoder needs no more than a part of the last packet for it. But there can be more.
+        let usual = expected.iter().copied().find(|expected| (0..last).contains(&padding(expected)));
+        let unusual = || expected.iter().copied().filter(|expected| (0..frames).contains(&padding(expected))).min();
+        let nearest = || expected.iter().copied().min_by_key(|expected| padding(expected).abs());
+        let Some(expected) = usual.or_else(unusual).or_else(nearest) else { return Ok(None) };
+
+        // Or there is a gap. It looks shorter than it is, by as much padding as there is. The very first page can begin anywhere.
+        let is_first = index == 0 && !self.supposed.is_empty();
+        if begin - expected >= if is_first { 1 } else { self.noticeable() / 4 } {
+            self.after_gap = Some(begin);
+            return Ok(Some(begin));
         }
-        let expected = [stated, counted].into_iter().flatten().min_by_key(|expected| (expected - (end - frames)).abs());
-        let Some(expected) = expected else { return Ok(None) };
-        // Or there is a gap before it.
-        let begin = if end - frames - expected >= self.noticeable() { end - frames } else { expected };
-        if end > begin {
-            self.drop_last(begin + frames - end);
+        // It cannot end before it begins.
+        if end > expected {
+            self.drop_last(expected + frames - end);
         }
-        Ok(Some(begin))
+        Ok(Some(expected))
+    }
+
+    /// Where the blocks before the one at `index` may end, the most likely place first.
+    fn ends_before(&self, index: usize) -> Vec<i64> {
+        if !self.supposed.is_empty() {
+            let before = self.frames_in(0..index);
+            return self.supposed.iter().map(|first| first + before).collect();
+        }
+        // By counting, and by the timestamps before. Each of them could be wrong.
+        let counted = self.counted.map(|counted| counted + self.frames_in(0..index));
+        let stated = self.following.range(..index).fold(self.end, |end, (block, timestamp)| {
+            self.numbering.frame_at(*timestamp).or(end).map(|first| first + self.frames(block))
+        });
+        counted.into_iter().chain(stated).collect()
+    }
+
+    fn frames_in(&self, blocks: Range<usize>) -> i64 {
+        self.following.range(blocks).map(|(block, _)| self.frames(block)).sum()
     }
 
     fn drop_last(&mut self, frames: i64) {
@@ -78,55 +106,72 @@ impl FfmpegReader {
     /// A recording of a broadcast can begin anywhere in it, and its times are those of the broadcast. And if there is more on the first
     /// page than its time, what is too much comes first and is not to be heard.
     pub(super) fn find_beginning(&mut self) -> Result<(), MediaError> {
+        let usual = self.beginning;
+        self.supposed = vec![usual];
         // The first block may be there already.
         if !self.following.is_empty() {
             self.date_newest()?;
         } else if !self.look_further()? {
             return Ok(());
         }
-        let (usual, page) = (self.beginning, self.page);
-        let Some(first) = self.numbering.frame_at(self.following[0].1).filter(|first| *first != usual) else {
-            return Ok(());
-        };
-        self.beginning = self.confirm_beginning(first, usual)?;
-        let before = self.beginning - usual;
-        if before > 0 {
-            self.numbering.begin_at(before);
-            self.beginning = usual;
-            if let Length::Exact(length) = &mut self.info.length {
-                *length = length.saturating_sub(before as u64);
-            }
+        let page = self.page;
+        let first = self.numbering.frame_at(self.following[0].1).unwrap_or(usual);
+        // What is too much on a page that is also the last one comes last.
+        let is_last = self.input.page().is_some_and(|page| page.ends_stream);
+        if first != usual && !(is_last && first < usual) {
+            let begin = self.confirm_beginning(first)?;
+            self.begin_at(begin);
+            let later = self.numbering.frame_at(self.following[0].1).map_or(0, |first| self.beginning - first);
+            self.first_page = page.map(|page| (page, later));
+            self.following[0].1 = self.numbering.timestamp_of(self.beginning);
         }
-        (self.counted, self.end) = (Some(self.beginning), Some(self.beginning));
-        let later = self.numbering.frame_at(self.following[0].1).map_or(0, |first| self.beginning - first);
-        self.first_page = page.map(|page| (page, later));
-        self.following[0].1 = self.numbering.timestamp_of(self.beginning);
+        self.supposed.clear();
         Ok(())
     }
 
-    /// Where the file begins if by its first page that is the frame `first`, and not the `usual` one. That page alone may be wrong, so
-    /// that the next two are asked as well.
-    fn confirm_beginning(&mut self, first: i64, usual: i64) -> Result<i64, MediaError> {
+    /// Has the first block begin at the frame `first`, or at zero if that is later, which is then where the media begins.
+    fn begin_at(&mut self, first: i64) {
+        let before = first - self.beginning;
+        if before > 0 {
+            self.numbering.begin_at(before);
+            self.after_gap = self.after_gap.map(|first| first - before);
+            if let Length::Exact(length) = &mut self.info.length {
+                *length = length.saturating_sub(before as u64);
+            }
+        } else {
+            self.beginning = first;
+        }
+        (self.counted, self.end) = (Some(self.beginning), Some(self.beginning));
+    }
+
+    /// Where the file begins if by its first page that is the frame `first`, and not the usual one. That page alone may be wrong, so that
+    /// the next two are asked as well.
+    fn confirm_beginning(&mut self, first: i64) -> Result<i64, MediaError> {
+        let usual = self.beginning;
+        self.supposed = vec![first, usual];
         let (mut others, mut frames, mut index) = (Vec::new(), 0, 0);
         while others.len() < 2 && (index < self.following.len() || self.look_further()?) {
             let (block, timestamp) = &self.following[index];
-            let begin = self.numbering.frame_at(*timestamp).map(|begin| begin - frames);
-            others.extend(begin.filter(|_| index > 0));
+            if let Some(begin) = self.numbering.frame_at(*timestamp).filter(|_| index > 0) {
+                others.push(begin - frames);
+                self.supposed.insert(1, begin - frames);
+            }
             (frames, index) = (frames + self.frames(block), index + 1);
         }
+
+        // There can be gaps between them, of which that before the last page may look shorter. And times that were written down from
+        // rounded ones are off by a little.
+        let is_gap = |first, later| self.is_gap(later - first) || self.after_gap.is_some() && later > first;
+        let goes_on = |first: i64, later: i64| first == later || is_gap(first, later);
+        let is_near = |first: i64, other: i64| (other - first).abs() < self.noticeable();
         Ok(match others[..] {
-            [] => first,
-            _ if others.contains(&first) => first,
-            [second, ..] if second == usual => usual,
-            // There may be a gap behind the first page, or only that one is wrong.
-            [second] => self.without_gap(first, second),
-            [second, third, ..] if second == third => self.without_gap(first, second),
+            [second, ..] if second != first && is_near(usual, second) => usual,
+            _ if others.is_empty() || others.iter().any(|later| goes_on(first, *later)) => first,
+            [second, third] if goes_on(second, third) => second,
+            _ if others.iter().any(|other| is_near(first, *other)) => first,
+            [second] => second,
+            [second, third] if is_near(second, third) => second,
             _ => usual,
         })
-    }
-
-    /// The first one of two frames where there can be a gap between them, and otherwise the second one.
-    fn without_gap(&self, first: i64, second: i64) -> i64 {
-        if self.is_gap(second - first) { first } else { second }
     }
 }

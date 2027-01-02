@@ -69,6 +69,10 @@ pub(crate) struct FfmpegReader {
     first_page: Option<(u64, i64)>,
     /// Where the page is on which the last block ended.
     page: Option<u64>,
+    /// The frames at which an Ogg file may begin, the most likely one first, until that is known.
+    supposed: Vec<i64>,
+    /// The number of the first frame of the last page of an Ogg file, if there is a gap before it.
+    after_gap: Option<i64>,
     /// The number of the next frame after `ahead`, by counting from where the last seek led, if that is known.
     counted: Option<i64>,
     /// The number of the same frame, by the last timestamp.
@@ -149,6 +153,8 @@ impl FfmpegReader {
             beginning: -delay,
             first_page: None,
             page: None,
+            supposed: Vec::new(),
+            after_gap: None,
             // There can be a gap even before the first sound.
             counted: Some(-delay.max(0)),
             end: Some(-delay.max(0)),
