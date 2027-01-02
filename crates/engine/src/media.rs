@@ -32,6 +32,20 @@ pub trait ByteOrigin: Send + Sync {
     fn source(&self) -> Arc<dyn ByteSource>;
 }
 
+/// How close to its target a seek has to lead.
+///
+/// It makes a difference only for a media that has nothing to look the target up in ([`Seeking::ReadThrough`]), and there only if it
+/// can at least be estimated where that is. Any other seek is exact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Aim {
+    /// To the very frame, whatever has to be read for that.
+    #[default]
+    Exact,
+    /// To about the target, if everything before it would have to be read otherwise. The sound is the media's as ever. What is only
+    /// about right is which moment of it that is said to be ([`Snapshot::is_estimated`](crate::Snapshot::is_estimated)).
+    Near,
+}
+
 /// One thing to play, and where to begin.
 #[derive(Clone)]
 pub struct Item {
@@ -39,23 +53,30 @@ pub struct Item {
     pub origin: Arc<dyn ByteOrigin>,
     /// The position its first sound is taken from. One that lies past the end starts it from its head.
     pub start: Duration,
+    /// How close to that it has to begin.
+    pub aim: Aim,
 }
 
 impl Item {
     /// The item whose bytes come from `origin`, from its head.
     pub fn new(origin: impl ByteOrigin + 'static) -> Self {
-        Self { origin: Arc::new(origin), start: Duration::ZERO }
+        Self { origin: Arc::new(origin), start: Duration::ZERO, aim: Aim::Exact }
     }
 
     /// The same item, from `start` on.
     pub fn starting_at(self, start: Duration) -> Self {
-        Self { start, ..self }
+        Self { start, aim: Aim::Exact, ..self }
+    }
+
+    /// The same item, from about `start` on, if the exact place could only be found by reading everything before it.
+    pub fn starting_near(self, start: Duration) -> Self {
+        Self { start, aim: Aim::Near, ..self }
     }
 }
 
 impl fmt::Debug for Item {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Item").field("start", &self.start).finish_non_exhaustive()
+        f.debug_struct("Item").field("start", &self.start).field("aim", &self.aim).finish_non_exhaustive()
     }
 }
 
@@ -100,8 +121,8 @@ impl Length {
 /// What has to be read for a seek to a place that is far from everything read before.
 ///
 /// So this is about how long a seek can take where the bytes come from afar, and lets a host show that it is waiting, or
-/// fetch them ahead of time. It is not about where a seek leads: that is the right frame in any case
-/// ([`AudioReader::seek`]).
+/// fetch them ahead of time. It is not about where a seek leads: that is the right frame in any case, unless a host asks for
+/// less ([`Aim::Near`]).
 ///
 /// It can be relied on for media as they are usually made. Where one is broken or so unusual that nobody can tell without
 /// reading it, the answer is [`ReadThrough`](Self::ReadThrough): then a seek takes no longer than is expected, but maybe less.
@@ -115,10 +136,16 @@ pub enum Seeking {
     Search,
     /// Everything up to the target. What was read once does not have to be read again: after that, a seek is direct.
     ///
-    /// Nothing in such a media tells where a moment is, and the engine does not guess. So where the bytes come from afar, a host is
-    /// advised not to offer seeks to what was not read yet, or to show that they take long. They are not refused: how long is too
-    /// long only the host can tell, and a file that is at hand is read in no time.
-    ReadThrough,
+    /// Nothing in such a media tells exactly where a moment is. Where the bytes are at hand that hardly matters, as they are read in
+    /// no time. Where they come from afar, what a host is advised to do depends on whether it can be estimated.
+    ReadThrough {
+        /// By how much the position can be wrong at most after a seek that need only lead [near](Aim::Near) its target. Such a seek
+        /// reads little, and a host can tell by this whether that is good enough for what it does.
+        ///
+        /// `None` if there is nothing to estimate from, and every seek is exact and reads everything. Then a host is advised not
+        /// to offer seeks to what was not read yet, or to show that they take long. They are not refused.
+        estimate: Option<Duration>,
+    },
 }
 
 /// What a media turned out to be once it was opened.
@@ -150,6 +177,15 @@ pub struct PcmBlock {
     pub samples: Vec<f32>,
 }
 
+/// Where an [`AudioReader`] has gone to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Landing {
+    /// The number of the next frame, or of the frames there are if the media ends before the target.
+    pub frame: u64,
+    /// Whether that number is only about right.
+    pub is_estimated: bool,
+}
+
 /// **The audio of one opened media, as one run of frames.**
 ///
 /// Frame 0 is the first frame that was there before encoding, and the last one is the last that was: what an encoder
@@ -168,6 +204,17 @@ pub trait AudioReader: Send {
     /// The frames are to be the same as if everything before had been decoded: whatever a decoder needs to settle
     /// happens here and is not heard.
     fn seek(&mut self, frame: u64) -> Result<u64, MediaError>;
+
+    /// As [`seek`](Self::seek), but if that had to read everything before `frame`, it may lead to some other frame close to it, and
+    /// say that it is `frame`.
+    ///
+    /// Frames are counted on from there. Until something else is sought, the numbers of what was read since then stand for the same
+    /// frames whenever they are sought like this again: nothing is skipped or heard twice when the output has to begin anew.
+    /// How far they are off shows at the end of the media, if it has stated how long it is. From then on they count as what
+    /// they should have been.
+    fn seek_near(&mut self, frame: u64) -> Result<Landing, MediaError> {
+        Ok(Landing { frame: self.seek(frame)?, is_estimated: false })
+    }
 
     /// Replaces `block` by the next frames, one or more of them, and says so with `true`; `false` at the end.
     fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError>;

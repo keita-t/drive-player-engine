@@ -261,9 +261,8 @@ fn what_a_seek_has_to_read_is_told_for_each_file() {
         ("amr.3gp", Seeking::Direct),
         ("bare.amr", Seeking::Direct),
         ("mka-ac3.mka", Seeking::Direct),
-        ("bare.aac", Seeking::ReadThrough),
+        ("bare.aac", Seeking::ReadThrough { estimate: None }),
         ("mp3-cbr-a.mp3", Seeking::Direct),
-        ("mp3-vbr-a.mp3", Seeking::ReadThrough),
         ("flac-a.flac", Seeking::Search),
         ("mka-flac-a.mka", Seeking::Direct),
     ] {

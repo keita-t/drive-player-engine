@@ -17,7 +17,7 @@ use std::{
 
 use crate::{
     convert::Converter,
-    media::{AudioReader, Length, MediaError, MediaInfo, PcmBlock},
+    media::{Aim, AudioReader, Landing, Length, MediaError, MediaInfo, PcmBlock},
     mix::Mixer,
     output::StreamSpec,
     session::PlayingId,
@@ -33,8 +33,11 @@ pub(crate) const FIRST_MOMENTS: Duration = Duration::from_millis(10);
 pub(crate) struct Voice {
     pub id: PlayingId,
     reader: Box<dyn AudioReader>,
-    /// The frame of the media its sound on the tape begins with.
+    /// The frame of the media its sound on the tape begins with, and how close to that it has to begin.
     start: u64,
+    aim: Aim,
+    /// Whether the frames are counted from an estimate.
+    is_estimated: bool,
     /// The next frame to be read.
     at: u64,
     /// What was read ahead of that, and how it went on after it, unless that is still to be seen.
@@ -44,18 +47,20 @@ pub(crate) struct Voice {
 
 impl Voice {
     /// The playing of `reader` from `start` on, or from its head when it does not reach that far.
-    pub fn new(id: PlayingId, mut reader: Box<dyn AudioReader>, start: Duration) -> Result<Self, MediaError> {
+    pub fn new(id: PlayingId, mut reader: Box<dyn AudioReader>, start: Duration, aim: Aim) -> Result<Self, MediaError> {
         let info = reader.info();
         let wanted = duration_to_frames(start, info.sample_rate);
-        let mut start = 0;
+        let mut landing = Landing { frame: 0, is_estimated: false };
         // An estimate does not tell. Then only going there does.
         if wanted > 0 && !matches!(info.length, Length::Exact(length) if wanted >= length) {
-            start = reader.seek(wanted)?;
-            if start < wanted {
-                start = reader.seek(0)?;
+            landing = go(&mut *reader, wanted, aim)?;
+            // That an estimate led past the end does not say that the start lies there.
+            if landing.frame < wanted && !landing.is_estimated {
+                landing.frame = reader.seek(0)?;
             }
         }
-        let mut voice = Self { id, reader, start, at: start, first: VecDeque::new(), then: None };
+        let Landing { frame: start, is_estimated } = landing;
+        let mut voice = Self { id, reader, start, aim, is_estimated, at: start, first: VecDeque::new(), then: None };
         voice.read_first_moments();
         Ok(voice)
     }
@@ -94,9 +99,16 @@ impl Voice {
     fn rewind(&mut self) -> Result<(), MediaError> {
         self.first.clear();
         self.then = None;
-        self.start = self.reader.seek(self.start)?;
+        let landing = go(&mut *self.reader, self.start, self.aim)?;
+        self.start = landing.frame;
+        self.is_estimated = landing.is_estimated;
         self.at = self.start;
         Ok(())
+    }
+
+    /// Whether the position its sound begins at is only about right.
+    pub fn is_estimated(&self) -> bool {
+        self.is_estimated
     }
 
     pub fn info(&self) -> &MediaInfo {
@@ -108,9 +120,23 @@ impl Voice {
         frames_to_duration(self.start, self.info().sample_rate)
     }
 
-    /// Lets its sound begin at `start`. The reader follows when it is next to be written.
-    pub fn start_at(&mut self, start: Duration) {
+    /// Lets its sound begin at `start`, or close to it. The reader follows when it is next to be written.
+    pub fn start_at(&mut self, start: Duration, aim: Aim) {
         self.start = duration_to_frames(start, self.info().sample_rate);
+        self.aim = aim;
+    }
+
+    /// Whether the reader has to go somewhere for the sound to begin where it should.
+    fn is_elsewhere(&self) -> bool {
+        self.at != self.start || self.is_estimated && self.aim == Aim::Exact
+    }
+}
+
+/// Has `reader` go to `frame`.
+fn go(reader: &mut dyn AudioReader, frame: u64, aim: Aim) -> Result<Landing, MediaError> {
+    match aim {
+        Aim::Exact => reader.seek(frame).map(|frame| Landing { frame, is_estimated: false }),
+        Aim::Near => reader.seek_near(frame),
     }
 }
 
@@ -133,6 +159,7 @@ pub(crate) enum Order {
     /// Write the current voice from another position, and let go of the one after it.
     Seek {
         to: Duration,
+        aim: Aim,
         cut: Cut,
     },
     /// The current voice has been written to its end, and this one follows it. `cut` is at the seam, or wherever the output
@@ -221,6 +248,16 @@ pub(crate) struct Written {
     pub failure: Option<MediaError>,
 }
 
+/// A voice that need only begin near its start has gone there.
+#[derive(Debug)]
+pub(crate) struct Landed {
+    pub id: PlayingId,
+    /// The edition of the tape it is going to be written on.
+    pub edition: Edition,
+    /// Whether it is only about there.
+    pub is_estimated: bool,
+}
+
 /// What follows a voice that has been written to its end.
 pub(crate) enum Cue {
     /// This one.
@@ -233,6 +270,9 @@ pub(crate) enum Cue {
 
 /// Who knows what comes next: the session.
 pub(crate) trait Director {
+    /// Says how a voice has come to where it begins, before any of its sound is on the tape.
+    fn landed(&self, landed: Landed);
+
     /// Says that a voice has been written to its end, and asks what follows. From here on that may be on the tape.
     fn written(&self, written: Written) -> Cue;
 }
@@ -274,15 +314,20 @@ impl Part {
     fn rewind(&mut self, channels: usize) {
         self.mixer = Mixer::new(&self.voice.info().speakers, channels);
         self.seam = None;
-        self.astray |= self.voice.at != self.voice.start;
+        self.astray |= self.voice.is_elsewhere();
         self.voice.at = self.voice.start;
     }
 
-    /// As [`AudioReader::read`].
-    fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
+    /// Has the reader go to where the voice begins, if it is somewhere else. Says whether it was.
+    fn find_beginning(&mut self) -> Result<bool, MediaError> {
         if self.astray {
             self.voice.rewind()?;
         }
+        Ok(std::mem::take(&mut self.astray))
+    }
+
+    /// As [`AudioReader::read`], from where the voice begins.
+    fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
         let more = self.voice.read(block);
         self.astray = more.is_err();
         if let Ok(true) = more {
@@ -334,7 +379,12 @@ impl Recorder {
         };
         let Some(part) = part else { return Step::Idle };
         let channels = usize::from(desk.spec.channels);
-        let failure = match part.read(&mut self.block) {
+        let found = part.find_beginning();
+        if matches!(found, Ok(true)) && part.voice.aim == Aim::Near {
+            let (id, is_estimated) = (part.voice.id, part.voice.is_estimated());
+            director.landed(Landed { id, edition: desk.tape.edition(), is_estimated });
+        }
+        let failure = match found.and_then(|_| part.read(&mut self.block)) {
             Ok(true) => {
                 desk.converter.push(part.mixer.mix(&self.block.samples, &mut self.mixed), &mut self.ready);
                 return Step::Worked;
@@ -420,11 +470,11 @@ impl Recorder {
                 self.next = None;
                 self.begin(Turn::Current);
             }
-            Order::Seek { to, cut } => {
+            Order::Seek { to, aim, cut } => {
                 self.start_over(cut);
                 self.next = None;
                 if let Some(current) = &mut self.current {
-                    current.voice.start_at(to);
+                    current.voice.start_at(to, aim);
                     self.begin(Turn::Current);
                 }
             }

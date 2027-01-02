@@ -14,14 +14,14 @@ pub(crate) fn seeking(input: &Input) -> Seeking {
             if input.is_indexed() {
                 Seeking::Direct
             } else {
-                Seeking::ReadThrough
+                Seeking::ReadThrough { estimate: None }
             }
         }
         _ if input.is_steady() => Seeking::Direct,
         // A seek table of FLAC makes no difference: FFmpeg uses it only for seeks that do not have to be exact.
         "ogg" | "flac" => Seeking::Search,
         "wav" if !matches!(input.codec().as_str(), "mp2" | "mp3" | "ac3" | "dts") => Seeking::Direct,
-        _ if input.has_generic_index() => Seeking::ReadThrough,
+        _ if input.has_generic_index() => Seeking::ReadThrough { estimate: input.error() },
         _ => Seeking::Direct,
     }
 }
@@ -35,10 +35,11 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
-    use drive_player_engine::{ByteSource, MediaError};
+    use drive_player_engine::{AudioReader, ByteSource, Landing, Length, MediaError, MediaOpener, PcmBlock};
     use ffmpeg_sys::*;
 
     use super::*;
+    use crate::{FfmpegOpener, contents::Contents};
 
     /// Bytes that keep track of which of them are read.
     struct Watched {
@@ -107,12 +108,19 @@ mod tests {
     fn begun(bytes: &Arc<Watched>) -> Input {
         let mut input = Input::open_as_large(bytes.clone(), bytes.bytes.len() as u64).unwrap();
         next(&mut input).unwrap();
+        input.forget_opening();
         input
     }
 
-    /// What is said about the media in `bytes`.
+    /// Whether it can also be estimated where something is, is another matter.
+    const READ_THROUGH: Seeking = Seeking::ReadThrough { estimate: None };
+
+    /// What is said about the media in `bytes`, but for that.
     fn stated(bytes: &[u8]) -> Seeking {
-        seeking(&begun(&Watched::new(bytes)))
+        match seeking(&begun(&Watched::new(bytes))) {
+            Seeking::ReadThrough { .. } => READ_THROUGH,
+            other => other,
+        }
     }
 
     /// What it turns out to take at worst to get to a place in it, if up to `near` of all its bytes are few.
@@ -139,7 +147,7 @@ mod tests {
         }
         match returns {
             0 | 1 if (most as f64) < near * bytes.len() as f64 => Seeking::Direct,
-            0 | 1 => Seeking::ReadThrough,
+            0 | 1 => READ_THROUGH,
             _ => Seeking::Search,
         }
     }
@@ -312,12 +320,12 @@ mod tests {
             ((|_| true) as fn(usize) -> bool, Seeking::Direct),
             // Every half minute, and every minute.
             (|cluster| cluster % 6 == 0, Seeking::Direct),
-            (|cluster| cluster % 12 == 0, Seeking::ReadThrough),
-            (|cluster| cluster < 30, Seeking::ReadThrough),
-            (|cluster| cluster < 2, Seeking::ReadThrough),
-            (|cluster| cluster == 0 || cluster == 59, Seeking::ReadThrough),
-            (|cluster| cluster == 0, Seeking::ReadThrough),
-            (|_| false, Seeking::ReadThrough),
+            (|cluster| cluster % 12 == 0, READ_THROUGH),
+            (|cluster| cluster < 30, READ_THROUGH),
+            (|cluster| cluster < 2, READ_THROUGH),
+            (|cluster| cluster == 0 || cluster == 59, READ_THROUGH),
+            (|cluster| cluster == 0, READ_THROUGH),
+            (|_| false, READ_THROUGH),
         ] {
             assert_eq!(said_of(Matroska { indexed, ..Matroska::default() }), expected);
         }
@@ -331,18 +339,25 @@ mod tests {
         assert_eq!(said_of(Matroska { before: 200_000, ..Matroska::default() }), Seeking::Direct);
         // A second list is there for clusters alone. An index in that is not expected, and only found by a seek.
         let bytes = Matroska { listed: Listed::List, ..Matroska::default() }.bytes();
-        assert_eq!((stated(&bytes), measured(&bytes, 0.13)), (Seeking::ReadThrough, Seeking::Direct));
+        assert_eq!((stated(&bytes), measured(&bytes, 0.13)), (READ_THROUGH, Seeking::Direct));
     }
 
     #[test]
     fn an_index_that_ffmpeg_does_not_trust_is_none() {
         // With times of more than a day.
-        assert_eq!(said_of(Matroska { late: 100_000_000, ..Matroska::default() }), Seeking::ReadThrough);
+        assert_eq!(said_of(Matroska { late: 100_000_000, ..Matroska::default() }), READ_THROUGH);
     }
 
     #[test]
     fn an_index_is_used_though_something_else_is_missing() {
         assert_eq!(said_of(Matroska { listed: Listed::IndexAndMore, ..Matroska::default() }), Seeking::Direct);
+    }
+
+    /// Whether no byte is in two of these stretches.
+    fn is_read_once(read: &[(u64, u64)]) -> bool {
+        let is_apart =
+            |(at, one): (usize, &(u64, u64))| read[..at].iter().all(|other| one.0 >= other.1 || one.1 <= other.0);
+        read.iter().enumerate().all(is_apart)
     }
 
     #[test]
@@ -354,11 +369,7 @@ mod tests {
         // From the beginning to some place in the sound, in between which it turned to the index.
         let read = std::mem::take(&mut *watched.read.lock().unwrap());
         assert!(read.contains(&(index, bytes.len() as u64)), "{read:?}");
-        assert!(
-            read.iter()
-                .enumerate()
-                .all(|(at, one)| read[..at].iter().all(|other| one.0 >= other.1 || one.1 <= other.0))
-        );
+        assert!(is_read_once(&read));
         // Nor is it when that is needed.
         input.seek(200_000).unwrap();
         next(&mut input).unwrap();
@@ -369,7 +380,7 @@ mod tests {
     fn an_index_that_was_cut_off_is_none() {
         let bytes = Matroska::default().bytes();
         let bytes = &bytes[..bytes.len() * 9 / 10];
-        assert_eq!((stated(bytes), measured(bytes, 0.13)), (Seeking::ReadThrough, Seeking::ReadThrough));
+        assert_eq!((stated(bytes), measured(bytes, 0.13)), (READ_THROUGH, READ_THROUGH));
     }
 
     /// Writes `new` over every `old` in `bytes`.
@@ -395,12 +406,12 @@ mod tests {
     fn the_index_of_a_video_helps_if_it_has_places_all_over_the_file() {
         let beside = |indexed| Matroska { indexed, is_beside_video: true, ..Matroska::default() };
         assert_eq!(said_of(beside(|_| true)), Seeking::Direct);
-        assert_eq!(said_of(beside(|cluster| cluster < 30)), Seeking::ReadThrough);
+        assert_eq!(said_of(beside(|cluster| cluster < 30)), READ_THROUGH);
         let mut bytes = beside(|_| true).bytes();
         leads_to_the_right_packets(&bytes);
         // But not the index of something that is not there.
         replace(&mut bytes, &element(0xf7, &[2]), &element(0xf7, &[3]));
-        assert_eq!((stated(&bytes), measured(&bytes, 0.13)), (Seeking::ReadThrough, Seeking::ReadThrough));
+        assert_eq!((stated(&bytes), measured(&bytes, 0.13)), (READ_THROUGH, READ_THROUGH));
     }
 
     /// What a file without a container begins with, and `count` packets as in it. `bits` is how many there are in a second where the
@@ -512,7 +523,7 @@ mod tests {
                     assert!(packets(&bytes).len() >= 500, "{file}");
                     leads_to_the_right_packets(&bytes);
                     if at == 1 {
-                        assert_eq!(stated(&bytes), Seeking::ReadThrough, "{file}");
+                        assert_eq!(stated(&bytes), READ_THROUGH, "{file}");
                     }
                 }
             }
@@ -585,8 +596,8 @@ mod tests {
             (2_002, Seeking::Direct),
             (1_800, Seeking::Direct),
             // Others are smaller, or larger.
-            (2_400, Seeking::ReadThrough),
-            (1_000, Seeking::ReadThrough),
+            (2_400, READ_THROUGH),
+            (1_000, READ_THROUGH),
         ] {
             let bytes = counted(count, &sound);
             assert_eq!((stated(&bytes), measured(&bytes, 0.03)), (expected, expected), "{count}");
@@ -652,6 +663,295 @@ mod tests {
         }
     }
 
+    /// An MP3 file with packets of any size, and a table of where they are, as encoders make it. `loud` says how large the packet
+    /// with a number is, from 0 to 1.
+    fn variable(count: usize, loud: impl Fn(usize) -> f64) -> Vec<u8> {
+        let bytes = fixture("mp3-vbr-a.mp3");
+        let mut sizes = packets(&bytes);
+        let mut head = bytes[..sizes[0].position as usize].to_vec();
+        sizes.sort_by_key(|packet| packet.bytes.len());
+        let sound: Vec<_> =
+            (0..count).map(|number| &sizes[((sizes.len() - 1) as f64 * loud(number)) as usize].bytes[..]).collect();
+
+        // They keep up to 400 places, and every other one of those when there are more.
+        let (mut ends, mut every, mut end) = (Vec::new(), 1, 0);
+        for (number, packet) in sound.iter().enumerate() {
+            end += packet.len();
+            if (number + 1) % every == 0 {
+                ends.push(end);
+            }
+            if ends.len() == 400 {
+                ends = ends.into_iter().skip(1).step_by(2).collect();
+                every *= 2;
+            }
+        }
+        let tag = head.windows(4).position(|bytes| bytes == b"Xing").unwrap();
+        head[tag + 8..][..4].copy_from_slice(&(count as u32).to_be_bytes());
+        head[tag + 12..][..4].copy_from_slice(&(end as u32).to_be_bytes());
+        // What the encoder put before and after the sound. The latter is more than a packet, even without the frames that come out late.
+        head[tag + 141..][..3].copy_from_slice(&(576_u32 << 12 | 1_720).to_be_bytes()[1..]);
+        for entry in 1..100 {
+            head[tag + 16 + entry] = (256 * ends[entry * ends.len() / 100] / end) as u8;
+        }
+        [head, sound.concat()].concat()
+    }
+
+    /// Some of these: as loud all the time, louder and louder, mostly silent, and changing quickly.
+    fn all_variable() -> Vec<Vec<u8>> {
+        let noise = |number: usize| (number * 7_919 % 101) as f64 / 101.0;
+        vec![
+            variable(3_000, noise),
+            variable(5_000, |number| number as f64 / 5_000.0),
+            variable(4_000, |number| if (900..1_700).contains(&number) { noise(number) } else { 0.0 }),
+            variable(2_500, |number| f64::from(u8::from(number / 200 % 2 == 0))),
+        ]
+    }
+
+    /// How many packets the time of `found` is from where it should be, and the number of the packet that it is.
+    fn astray(all: &[Packet], found: &Packet) -> (i64, usize) {
+        let number = all.iter().position(|packet| packet.position == found.position).unwrap();
+        let duration = all[1].timestamp - all[0].timestamp;
+        assert_eq!((found.timestamp - all[number].timestamp) % duration, 0);
+        ((found.timestamp - all[number].timestamp) / duration, number)
+    }
+
+    #[test]
+    fn an_estimate_is_off_by_no_more_than_it_says() {
+        for bytes in all_variable() {
+            let all = packets(&bytes);
+            let duration = all[1].timestamp - all[0].timestamp;
+            let (mut worst, mut error) = (0, 0);
+            for target in all.iter().skip(all.len() / 50).step_by(all.len() / 60) {
+                let watched = Watched::closely(&bytes);
+                let mut input = begun(&watched);
+                watched.read.lock().unwrap().clear();
+                let Seeking::ReadThrough { estimate: Some(estimate) } = seeking(&input) else { panic!() };
+                error = (estimate.as_secs_f64() * 14_112_000.0 / duration as f64).round() as i64;
+                assert!(input.seek_near(target.timestamp).unwrap());
+                let found = next(&mut input).unwrap();
+                assert_eq!(found.timestamp, target.timestamp, "it is said to be the right one");
+                worst = worst.max(astray(&all, &found).0.abs());
+                // From an entry of the table up to the target, twice, and a little more.
+                let read: u64 = watched.read.lock().unwrap().iter().map(|(start, end)| end - start).sum();
+                assert!(read < bytes.len() as u64 / 10 + 10_000, "{read} of {}", bytes.len());
+            }
+            assert!(0 < worst && worst <= error, "{worst} packets, and not {error}");
+            assert!(error < all.len() as i64 / 5, "{error} of {}", all.len());
+        }
+    }
+
+    #[test]
+    fn what_an_estimate_led_to_does_not_mix_with_what_is_right() {
+        let bytes = &all_variable()[1];
+        let all = packets(bytes);
+        let mut input = begun(&Watched::new(bytes));
+        let go = |input: &mut Input, to: usize, is_near: bool| {
+            let timestamp = all[to].timestamp;
+            let is_estimated =
+                if is_near { input.seek_near(timestamp).unwrap() } else { input.seek(timestamp).is_err() };
+            let (off, number) = astray(&all, &next(input).unwrap());
+            for _ in 0..100 {
+                // All that follow are off by as much.
+                assert_eq!(astray(&all, &next(input).unwrap()).0, off);
+            }
+            (is_estimated, off, number)
+        };
+        let (is_estimated, off, place) = go(&mut input, 3_000, true);
+        assert!(is_estimated && off != 0);
+        // The same again, forth and back, as far as it was read and a little further.
+        assert_eq!(go(&mut input, 3_040, true), (true, off, place + 40));
+        assert_eq!(go(&mut input, 3_010, true), (true, off, place + 10));
+        assert_eq!(go(&mut input, 3_160, true), (true, off, place + 160));
+        // Somewhere else it is another estimate.
+        let (is_estimated, other, _) = go(&mut input, 4_000, true);
+        assert!(is_estimated && other != off);
+        // None of that counts when it has to be exact.
+        for to in [3_010, 500, 4_010, 2_000] {
+            assert_eq!(go(&mut input, to, false), (false, 0, to));
+        }
+        // Now everything up to there is known, and nothing has to be estimated.
+        for to in [4_000, 3_000, 4_050] {
+            assert_eq!(go(&mut input, to, true), (false, 0, to));
+        }
+        let (is_estimated, off, place) = go(&mut input, 4_500, true);
+        assert!(is_estimated && off != 0);
+
+        // Once it is known how far off it was, that stretch counts as well, for exact seeks too. What comes before it does as ever.
+        input.settle(-off * (all[1].timestamp - all[0].timestamp));
+        for (to, is_near) in [(place + 20, true), (place + 90, false), (300, false), (place + 30, false), (4_060, true)]
+        {
+            assert_eq!(go(&mut input, to, is_near), (false, 0, to));
+        }
+    }
+
+    #[test]
+    fn the_table_is_found_without_reading_anything_for_it() {
+        let bytes = variable(3_000, |number| (number % 7) as f64 / 7.0);
+        let sound = &bytes[bytes.windows(4).position(|bytes| bytes == b"Xing").unwrap() - 36..];
+        // With a picture of any size in front of it.
+        for size in [1_000_usize, 64_000, 65_400, 70_000, 300_000] {
+            let [a, b, c, d] = [21, 14, 7, 0].map(|shift| (size >> shift & 0x7f) as u8);
+            let frame = [&b"APIC"[..], &(size as u32 - 10).to_be_bytes(), &[0, 0], b"\0image/jpeg\0\x03\0"].concat();
+            let picture = [&b"ID3\x03\0\0"[..], &[a, b, c, d], &frame, &vec![0x55; size - frame.len()]].concat();
+            let bytes = [&picture[..], sound].concat();
+            let watched = Watched::new(&bytes);
+            let mut input = Input::open(watched.clone(), bytes.len() as u64).unwrap();
+            next(&mut input).unwrap();
+            assert!(matches!(seeking(&input), Seeking::ReadThrough { estimate: Some(_) }), "{size}");
+            let read = watched.read.lock().unwrap();
+            // After a very large one FFmpeg itself goes back to the sound.
+            assert!(is_read_once(&read) || size == 300_000, "{size}: {read:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_close_is_read_and_not_estimated() {
+        let bytes = variable(3_000, |number| (number % 7) as f64 / 7.0);
+        let all = packets(&bytes);
+        let go = |to: usize| {
+            let mut input = Input::open(Watched::new(&bytes), bytes.len() as u64).unwrap();
+            next(&mut input).unwrap();
+            let is_estimated = input.seek_near(all[to].timestamp).unwrap();
+            (is_estimated, next(&mut input).unwrap().position - all[to].position)
+        };
+        let one_read = all.iter().position(|packet| packet.position > 64 * 1_024).unwrap();
+        assert_eq!((go(one_read / 2), go(one_read - 40)), ((false, 0), (false, 0)));
+        assert!(go(one_read + 100).0);
+    }
+
+    #[test]
+    fn the_shortest_of_files_have_an_end_as_well() {
+        let bytes = fixture("mp3-vbr-a.mp3");
+        let mut input = begun(&Watched::new(&bytes));
+        let all = packets(&bytes);
+        for packet in &all {
+            input.seek(all[0].timestamp).unwrap();
+            input.seek_near(packet.timestamp).unwrap();
+            while next(&mut input).is_some() {}
+        }
+        let mut reader = FfmpegOpener.open(Watched::new(&bytes), bytes.len() as u64).unwrap();
+        for frame in (0..30_011).step_by(700) {
+            assert_eq!(reader.seek_near(frame).unwrap(), Landing { frame, is_estimated: false });
+        }
+    }
+
+    #[test]
+    fn at_the_end_an_estimate_is_put_right() {
+        let mut was_off = false;
+        for bytes in &all_variable()[1..3] {
+            let (all, source) = (packets(bytes), Watched::new(bytes));
+            let open = || FfmpegOpener.open(source.clone(), bytes.len() as u64).unwrap();
+            let rest = |reader: &mut dyn AudioReader| {
+                let (mut samples, mut block) = (Vec::new(), PcmBlock::default());
+                while reader.read(&mut block).unwrap() {
+                    samples.extend_from_slice(&block.samples);
+                }
+                samples
+            };
+            let whole = rest(&mut *open());
+            let channels = open().info().speakers.len();
+            let Length::Exact(length) = open().info().length else { panic!() };
+            assert_eq!(whole.len(), length as usize * channels);
+            for target in [length / 2, length * 99 / 100] {
+                let mut reader = open();
+                let landing = reader.seek_near(target).unwrap();
+                assert_eq!(landing, Landing { frame: target, is_estimated: true });
+                // It ends as it always does, with nothing added and nothing missing.
+                let heard = rest(&mut *reader);
+                let real = whole.len() - heard.len();
+                assert!(heard == whole[real..], "from frame {target}");
+                let off = real as i64 / channels as i64 - target as i64;
+                assert_eq!(off % 1_152, 0, "{off}");
+                was_off |= off != 0;
+
+                // From then on it is known where that was, and that is read no more.
+                source.read.lock().unwrap().clear();
+                for near in [true, false] {
+                    let again = (target + length) / 2 + off.unsigned_abs();
+                    if again < length {
+                        let landing = if near {
+                            reader.seek_near(again).unwrap()
+                        } else {
+                            Landing { frame: reader.seek(again).unwrap(), is_estimated: false }
+                        };
+                        assert_eq!(landing, Landing { frame: again, is_estimated: false });
+                        assert!(rest(&mut *reader) == whole[again as usize * channels..], "from frame {again}");
+                    }
+                }
+                let first = all[all.len() * 4 / 10].position as u64;
+                assert!(source.read.lock().unwrap().iter().all(|(start, _)| *start > first));
+
+                // What comes before is found as if there had been no estimate, and that again after it.
+                let before = length / 4;
+                assert_eq!(reader.seek(before).unwrap(), before);
+                let (after, expected) = (rest(&mut *reader), &whole[before as usize * channels..]);
+                assert_eq!(after.len(), expected.len());
+                // The packets were not made to follow each other like this, and the decoder takes long to forget that.
+                let worst = after.iter().zip(expected).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(worst < 0.02, "off by {worst} from frame {before}");
+            }
+        }
+        assert!(was_off);
+    }
+
+    #[test]
+    fn a_table_that_makes_no_sense_is_none() {
+        let bytes = variable(1_000, |number| number as f64 / 1_000.0);
+        let tag = bytes.windows(4).position(|bytes| bytes == b"Xing").unwrap();
+        let estimate = |change: fn(&mut [u8])| {
+            let mut bytes = bytes.clone();
+            change(&mut bytes[tag..]);
+            match seeking(&begun(&Watched::new(&bytes))) {
+                Seeking::ReadThrough { estimate } => estimate,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(estimate(|_| ()).is_some());
+        // There is none, or no number of packets or bytes.
+        assert_eq!(estimate(|tag| tag[7] &= !4), None);
+        assert_eq!(estimate(|tag| tag[7] &= !1), None);
+        assert_eq!(estimate(|tag| tag[7] &= !2), None);
+        // It goes back, or nowhere.
+        assert_eq!(estimate(|tag| tag[16 + 50] = 0), None);
+        assert_eq!(estimate(|tag| tag[16..116].fill(0)), None);
+        // It is not one.
+        assert_eq!(estimate(|tag| tag[..4].fill(0)), None);
+        // Some of what it is about was cut off. Then the end does not tell how far off an estimate was.
+        let said = |bytes: &[u8]| seeking(&begun(&Watched::new(bytes)));
+        assert!(matches!(said(&bytes), Seeking::ReadThrough { estimate: Some(_) }));
+        assert_eq!(said(&bytes[..bytes.len() - 500]), READ_THROUGH);
+        // Nor does it if something else was put behind it, which FFmpeg sees by the size.
+        assert_eq!(said(&[&bytes[..], &bytes[bytes.len() / 5 * 4..]].concat()), READ_THROUGH);
+    }
+
+    #[test]
+    fn nothing_is_estimated_that_can_be_calculated() {
+        let (_, sound) = bare("bare.mp3", Some(160_000), 2_000);
+        // There is a table in this one as well.
+        let bytes = counted(2_000, &sound);
+        let all = packets(&bytes);
+        assert!(Contents::find(&bytes[..542], 0).is_some());
+        let mut input = begun(&Watched::new(&bytes));
+        for to in [1_500, 700] {
+            assert!(!input.seek_near(all[to].timestamp).unwrap());
+            assert_eq!(next(&mut input).unwrap().position, all[to].position);
+        }
+    }
+
+    #[test]
+    fn where_an_estimate_leads_to_nothing_it_is_sought_exactly() {
+        let mut bytes = variable(1_000, |number| (number % 7) as f64 / 7.0);
+        let all = packets(&bytes);
+        // No packets for a while.
+        let (from, to) = (all[500].position as usize, all[560].position as usize);
+        bytes[from..to].fill(0);
+        let left = packets(&bytes);
+        let mut input = begun(&Watched::new(&bytes));
+        let target = &left[530];
+        assert!(!input.seek_near(target.timestamp).unwrap());
+        assert_eq!(next(&mut input).unwrap().position, target.position);
+    }
+
     #[test]
     fn a_seek_table_of_flac_is_not_used() {
         let bytes = fixture("flac-a.flac");
@@ -673,9 +973,9 @@ mod tests {
         for (file, format, rate, byte_rate, expected) in [
             ("bare.mp2", 0x50, 44_100_u32, 32_000, Seeking::Direct),
             ("bare.mp3", 0x55, 44_100, 20_000, Seeking::Direct),
-            ("mp3-vbr-a.mp3", 0x55, 44_100, 20_000, Seeking::ReadThrough),
+            ("mp3-vbr-a.mp3", 0x55, 44_100, 20_000, READ_THROUGH),
             ("bare.ac3", 0x2000, 48_000, 24_000, Seeking::Direct),
-            ("dts.mp4", 0x2001, 48_000, 96_000, Seeking::ReadThrough),
+            ("dts.mp4", 0x2001, 48_000, 96_000, READ_THROUGH),
         ] {
             let sound = packets(&fixture(file)).into_iter().map(|packet| packet.bytes).collect::<Vec<_>>().concat();
             let [size, all, rate, byte_rate] =
@@ -683,7 +983,8 @@ mod tests {
             let [format, channels, block, bits] = [format, 2, 1, 0_u16].map(u16::to_le_bytes);
             let description = [&format[..], &channels, &rate, &byte_rate, &block, &bits].concat();
             let bytes = [b"RIFF", &all[..], b"WAVEfmt ", &[16, 0, 0, 0], &description, b"data", &size, &sound].concat();
-            assert_eq!((stated(&bytes), measured(&bytes, 0.9)), (expected, expected), "{file}");
+            assert_eq!(seeking(&begun(&Watched::new(&bytes))), expected, "{file}");
+            assert_eq!(measured(&bytes, 0.9), expected, "{file}");
             leads_to_the_right_packets(&bytes);
         }
     }

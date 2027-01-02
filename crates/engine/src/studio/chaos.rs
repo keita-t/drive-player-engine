@@ -191,6 +191,10 @@ fn run(seed: u64, rates: &[u32]) {
         if dice.roll(6) == 0 {
             media.stuck_at = Some(dice.roll(frames + 1));
         }
+        if media.stated.is_none() && dice.roll(3) == 0 {
+            // An estimate that happens to be right, so that what is heard can still be told. Whether it was is seen by the length.
+            media.misled = Some(0);
+        }
         // What a length that is not the real one makes of a start is another matter.
         let start = if media.stated.is_none() && dice.roll(6) == 0 { dice.roll(frames + 100) } else { 0 };
         let item = media.item().starting_at(Duration::from_secs(start) / media.rate);
@@ -237,7 +241,12 @@ fn run(seed: u64, rates: &[u32]) {
                 if let Some(playing) = playing {
                     let length = studio.snapshot().duration.unwrap_or_default().as_millis() as u64;
                     let to = Duration::from_millis(dice.roll(length + 100));
-                    studio.seek(playing, to).unwrap();
+                    if dice.roll(2) == 0 {
+                        studio.seek(playing, to).unwrap();
+                        assert!(!studio.snapshot().is_estimated, "seed {seed}");
+                    } else {
+                        studio.seek_near(playing, to).unwrap();
+                    }
                     let snapshot = studio.snapshot();
                     let expected = snapshot.duration.map_or(to, |length| to.min(length));
                     assert!(snapshot.playing != Some(playing) || snapshot.position == expected, "seed {seed}");

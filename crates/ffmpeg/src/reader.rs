@@ -5,7 +5,9 @@ use std::{
     sync::{Arc, Once},
 };
 
-use drive_player_engine::{AudioReader, ByteSource, Length, MediaError, MediaInfo, MediaOpener, PcmBlock, Speaker};
+use drive_player_engine::{
+    Aim, AudioReader, ByteSource, Landing, Length, MediaError, MediaInfo, MediaOpener, PcmBlock, Speaker,
+};
 use ffmpeg_sys::*;
 
 use crate::{
@@ -46,6 +48,12 @@ struct FfmpegReader {
     following: Option<(PcmBlock, i64)>,
     /// The number of the frame after all that was decoded, once a timestamp has told.
     end: Option<i64>,
+    /// The number of the frame after the last packet, if the media says how many there are, and how many frames before that are
+    /// only there to fill it up.
+    last: Option<(i64, i64)>,
+    /// How many frames are to be held back, since they are not heard if they are the last ones. FFmpeg cuts those off by their
+    /// timestamps, and these are not the right ones in a stretch that an estimate led to.
+    held_back: Option<i64>,
 }
 
 impl FfmpegReader {
@@ -93,9 +101,13 @@ impl FfmpegReader {
             codec: codec.clone(),
         };
         let preroll = preroll(&codec).max(parameters.seek_preroll.into());
+        let last = input.end_of_packets().and_then(|end| numbering.frame_at(end)).map(|last| match info.length {
+            Length::Exact(length) => (last, (last - length as i64).max(0)),
+            _ => (last, 0),
+        });
         let following = (!block.samples.is_empty()).then_some((block, timestamp));
-        let mut reader =
-            Self { input, decoder, info, numbering, preroll, ahead: VecDeque::new(), following, end: None };
+        let (ahead, end, held_back) = (VecDeque::new(), None, None);
+        let mut reader = Self { input, decoder, info, numbering, preroll, ahead, following, end, last, held_back };
         if reader.numbering.is_rounded() {
             reader.measure_blocks(-delay)?;
         }
@@ -169,7 +181,9 @@ impl FfmpegReader {
         let frames = self.frames(block);
         let end = self.numbering.frame_at(timestamp).or(self.end).map(|first| first + frames);
         self.end = end;
-        if let Some(padding) = end.map(|end| self.padding(end - frames, end)).filter(|padding| *padding > 0) {
+        if self.held_back.is_none()
+            && let Some(padding) = end.map(|end| self.padding(end - frames, end)).filter(|padding| *padding > 0)
+        {
             let mut following = PcmBlock::default();
             match self.decode_block(&mut following)? {
                 // The stated length is wrong, and what is there is heard.
@@ -207,14 +221,46 @@ impl FfmpegReader {
         Ok(None)
     }
 
+    /// Decodes so much that the frames to be held back come after the next block. At the end it drops those, and lets the estimate
+    /// that led here know where it should have been.
+    fn look_past_held_back(&mut self) -> Result<(), MediaError> {
+        while let Some(held_back) = self.held_back
+            && (self.ahead.is_empty()
+                || self.ahead.iter().skip(1).map(|block| self.frames(block)).sum::<i64>() < held_back)
+        {
+            if self.look_ahead()?.is_some() {
+                continue;
+            }
+            self.held_back = None;
+            let mut surplus = held_back as usize * self.info.speakers.len();
+            while let Some(block) = self.ahead.back_mut().filter(|_| surplus > 0) {
+                let dropped = surplus.min(block.samples.len());
+                block.samples.truncate(block.samples.len() - dropped);
+                surplus -= dropped;
+                if block.samples.is_empty() {
+                    self.ahead.pop_back();
+                }
+            }
+            if let (Some(end), Some((last, _))) = (self.end, self.last) {
+                self.input.settle(self.numbering.timestamp_of(last) - self.numbering.timestamp_of(end));
+            }
+        }
+        Ok(())
+    }
+
     /// Goes to `from` and decodes up to `target`, and says where that led: to `target`, or to the end of the media if that
     /// comes first. `None` if it did not come to either: a demuxer may also end up past the one, or find nothing, or not
     /// say where it is.
-    fn land(&mut self, from: i64, target: u64) -> Result<Option<u64>, MediaError> {
+    fn land(&mut self, from: i64, target: u64, aim: Aim) -> Result<Option<Landing>, MediaError> {
         self.ahead.clear();
         self.following = None;
         self.end = None;
-        self.input.seek(self.numbering.timestamp_of(from))?;
+        let timestamp = self.numbering.timestamp_of(from);
+        let is_estimated = match aim {
+            Aim::Exact => self.input.seek(timestamp).map(|()| false)?,
+            Aim::Near => self.input.seek_near(timestamp)?,
+        };
+        self.held_back = self.last.filter(|_| self.input.is_within_estimate()).map(|(_, padding)| padding);
         self.decoder.flush(&self.input)?;
 
         // Until the timestamps have told which frames these are, all of them are kept.
@@ -237,17 +283,19 @@ impl FfmpegReader {
                 Beginning::Unknown => break None,
             }
         };
-        match first {
+        let frame = match first {
             Some(first) if first <= target as i64 => {
                 let missing = self.pass_over(target as i64 - first)?;
-                Ok(Some(target - missing as u64))
+                // An estimate can lead so close to the end of a short media that it seems to end before it begins.
+                Some(target.saturating_sub(missing as u64))
             }
-            None if run.frames == 0 => Ok(match self.info.length {
+            None if run.frames == 0 => match self.info.length {
                 Length::Exact(length) => Some(length).filter(|length| *length <= target),
                 _ => None,
-            }),
-            _ => Ok(None),
-        }
+            },
+            _ => None,
+        };
+        Ok(frame.map(|frame| Landing { frame, is_estimated }))
     }
 }
 
@@ -264,8 +312,8 @@ impl AudioReader for FfmpegReader {
         // has nothing to compare with. Any earlier place will do as well, and only costs the decoding up to the target.
         let mut outcome = Ok(frame);
         for back in [0, second, 10 * second, frame as i64] {
-            match self.land(from - back, frame) {
-                Ok(Some(at)) => return Ok(at),
+            match self.land(from - back, frame, Aim::Exact) {
+                Ok(Some(landing)) => return Ok(landing.frame),
                 // Going on from there is better than nothing.
                 Ok(None) => outcome = Ok(frame),
                 Err(error @ MediaError::Io(_)) => return Err(error),
@@ -275,7 +323,17 @@ impl AudioReader for FfmpegReader {
         outcome
     }
 
+    fn seek_near(&mut self, frame: u64) -> Result<Landing, MediaError> {
+        match self.land(frame as i64 - self.preroll, frame, Aim::Near) {
+            Ok(Some(landing)) => Ok(landing),
+            Err(error @ MediaError::Io(_)) => Err(error),
+            // What is there is not what was expected. Everything else is tried to get to the right place.
+            Ok(None) | Err(_) => Ok(Landing { frame: self.seek(frame)?, is_estimated: false }),
+        }
+    }
+
     fn read(&mut self, block: &mut PcmBlock) -> Result<bool, MediaError> {
+        self.look_past_held_back()?;
         match self.ahead.pop_front() {
             Some(ahead) => {
                 *block = ahead;

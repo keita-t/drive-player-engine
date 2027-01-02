@@ -78,7 +78,7 @@ scripts/check.sh test docs      # 一部だけ。format、lint、test、model、
 | `test`（進行） | 何が、どの順で、どの位置として聞こえるか。スレッドを使わず、仮想の時間と出力で動かす | `crates/engine/src/studio/behaviour.rs` |
 | `test`（無作為な操作） | どんな操作、障害、届かないバイト、スレッドの入れ違いの列でも、`snapshot` の位置が、聞こえている frame と一致し、鳴るはずの frame が一つも欠けない。音が乱れている間は、ずれの上限を守る。どのサンプルレートでも、再生中の位置は実時間で進み、止まったままにならない | `crates/engine/src/studio/chaos.rs` |
 | `test`（形式） | 全 fixture が、元の frame を過不足なく返す。seek の先が通しの再生と一致する。読み取りの失敗が終わりに見えない。一部が壊れていても終わりまで進む | `crates/ffmpeg/tests/formats.rs` |
-| `test`（seek で読む量） | `MediaInfo::seeking` の答えが、全 fixture で、seek が実際に読む量と合う。Matroska では、索引がないもの、音声の一部しか載っていないもの、映像のものしかないもの、場所の述べ方が違うものも組み立てて確かめる。大きさが一定の音声では、計算した場所が先頭から数えた場所と一致し、途中で大きさが変わるファイルを見分けることを確かめる | `crates/ffmpeg/src/seeking.rs` |
+| `test`（seek で読む量） | `MediaInfo::seeking` の答えが、全 fixture で、seek が実際に読む量と合う。Matroska では、索引がないもの、音声の一部しか載っていないもの、映像のものしかないもの、場所の述べ方が違うものも組み立てて確かめる。大きさが一定の音声では、計算した場所が先頭から数えた場所と一致し、途中で大きさが変わるファイルを見分けることを確かめる。推定で移動する MP3 では、ずれが述べた上限に収まり、後の正確な seek に混ざらず、終わりで直ることを確かめる | `crates/ffmpeg/src/seeking.rs` |
 | `test`（出力の入れ替わり） | 出力が続けて失われ、知らせが前後しても、次の出力を開く。実際のスレッドで動かす | `crates/engine/tests/outputs.rs` |
 | `test`（全体） | 実際のスレッドと FFmpeg を通して、分けた二曲が元どおりにつながる | `crates/ffmpeg/tests/playback.rs` |
 | `test`（コマンド） | `dpe` がファイルを続けて書き出し、ごく短いファイルも落とさない。再生できないファイルは飛ばして先へ進み、書き出せなければ失敗で終わる | `crates/cli/tests/render.rs` |
