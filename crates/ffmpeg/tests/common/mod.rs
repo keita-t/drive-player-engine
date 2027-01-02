@@ -158,3 +158,22 @@ impl ByteSource for BrokenOff {
         Ok(count)
     }
 }
+
+/// An Ogg file with another content of its pages, each of which `change` is given with its number.
+pub fn change_pages(mut bytes: Vec<u8>, mut change: impl FnMut(usize, &mut [u8])) -> Vec<u8> {
+    let (mut at, mut number) = (0, 0);
+    while at < bytes.len() {
+        let segments = usize::from(bytes[at + 26]);
+        let size = 27 + segments + bytes[at + 27..][..segments].iter().map(|size| usize::from(*size)).sum::<usize>();
+        let page = &mut bytes[at..][..size];
+        change(number, page);
+        // The checksum is one of the page with zeros in its place.
+        page[22..26].fill(0);
+        let checksum = page.iter().fold(0_u32, |sum, byte| {
+            (0..8).fold(sum ^ u32::from(*byte) << 24, |sum, _| sum << 1 ^ if sum >> 31 == 1 { 0x04c1_1db7 } else { 0 })
+        });
+        page[22..26].copy_from_slice(&checksum.to_le_bytes());
+        (at, number) = (at + size, number + 1);
+    }
+    bytes
+}

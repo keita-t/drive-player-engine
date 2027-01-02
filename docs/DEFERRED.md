@@ -59,16 +59,6 @@ Android などで、デコードを音声 DSP に任せ、CPU を長く眠らせ
 Revisit when: 画面を消した再生の電力が、デコードのまとめ処理では足りないと分かったとき
 Related: [電力](architecture/playback.md#電力)
 
-### つなげた Ogg で、離れた位置へ速く移動する
-
-[つなげた Ogg](architecture/media.md#対応形式) への seek は、先頭から復号して数えるため、長い録音では遅い。部分の境目を探し、部分ごとに別のファイルとして
-開けば、ほかの Ogg と同じ速さになり、開いた時点で長さも分かる。一度実装したが（約 300 行）、珍しいファイルのための分岐としては大きいため、正しさだけを
-確保することにした。境目を探す読み取りは、つなげたファイルでだけ要る。
-
-Revisit when: つなげた Ogg を実際に使い、seek の待ち時間が問題になったとき
-Related: [対応形式](architecture/media.md#対応形式)
-Trace: [PR #1](https://github.com/keita-t/drive-player-engine-core/pull/1)（commit `8b1fca7` の `chain.rs` に実装例がある）
-
 ### 対応しない音声形式
 
 ExoPlayer が扱う音声形式のうち、次のものは鳴らせない。どれも `components.txt` への追加だけでは足りない。
