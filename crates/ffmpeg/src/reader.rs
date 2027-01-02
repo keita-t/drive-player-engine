@@ -6,7 +6,7 @@ use std::{
 };
 
 use drive_player_engine::{
-    Aim, AudioReader, ByteSource, Landing, Length, MediaError, MediaInfo, MediaOpener, PcmBlock, Speaker,
+    AudioReader, ByteSource, Landing, Length, MediaError, MediaInfo, MediaOpener, PcmBlock, Speaker,
 };
 use ffmpeg_sys::*;
 
@@ -221,8 +221,8 @@ impl FfmpegReader {
         Ok(None)
     }
 
-    /// Decodes so much that the frames to be held back come after the next block. At the end it drops those, and lets the estimate
-    /// that led here know where it should have been.
+    /// Decodes so much that the frames to be held back come after the next block. At the end it drops those, and takes note of where
+    /// the estimate that led here should have been.
     fn look_past_held_back(&mut self) -> Result<(), MediaError> {
         while let Some(held_back) = self.held_back
             && (self.ahead.is_empty()
@@ -242,7 +242,7 @@ impl FfmpegReader {
                 }
             }
             if let (Some(end), Some((last, _))) = (self.end, self.last) {
-                self.input.settle(self.numbering.timestamp_of(last) - self.numbering.timestamp_of(end));
+                self.input.note_error(self.numbering.timestamp_of(last) - self.numbering.timestamp_of(end));
             }
         }
         Ok(())
@@ -251,14 +251,15 @@ impl FfmpegReader {
     /// Goes to `from` and decodes up to `target`, and says where that led: to `target`, or to the end of the media if that
     /// comes first. `None` if it did not come to either: a demuxer may also end up past the one, or find nothing, or not
     /// say where it is.
-    fn land(&mut self, from: i64, target: u64, aim: Aim) -> Result<Option<Landing>, MediaError> {
+    fn land(&mut self, from: i64, target: u64, way: Way) -> Result<Option<Landing>, MediaError> {
         self.ahead.clear();
         self.following = None;
         self.end = None;
         let timestamp = self.numbering.timestamp_of(from);
-        let is_estimated = match aim {
-            Aim::Exact => self.input.seek(timestamp).map(|()| false)?,
-            Aim::Near => self.input.seek_near(timestamp)?,
+        let is_estimated = match way {
+            Way::Seek => self.input.seek(timestamp).map(|()| false)?,
+            Way::SeekNear => self.input.seek_near(timestamp)?,
+            Way::Resume => self.input.resume(timestamp).map(|()| self.input.is_within_estimate())?,
         };
         // Some of what the answer rests on is only seen now.
         self.info.seeking = seeking(&self.input);
@@ -301,12 +302,18 @@ impl FfmpegReader {
     }
 }
 
-impl AudioReader for FfmpegReader {
-    fn info(&self) -> &MediaInfo {
-        &self.info
-    }
+/// How a target is meant.
+#[derive(Clone, Copy)]
+enum Way {
+    Seek,
+    SeekNear,
+    /// By the number it had when it was read.
+    Resume,
+}
 
-    fn seek(&mut self, frame: u64) -> Result<u64, MediaError> {
+impl FfmpegReader {
+    /// Goes to `frame`, which is meant in that `way`, and returns where that led.
+    fn go(&mut self, frame: u64, way: Way) -> Result<u64, MediaError> {
         let second = i64::from(self.info.sample_rate);
         // The preroll of the first frames is what the encoder put before them.
         let from = frame as i64 - self.preroll;
@@ -314,7 +321,7 @@ impl AudioReader for FfmpegReader {
         // has nothing to compare with. Any earlier place will do as well, and only costs the decoding up to the target.
         let mut outcome = Ok(frame);
         for back in [0, second, 10 * second, frame as i64] {
-            match self.land(from - back, frame, Aim::Exact) {
+            match self.land(from - back, frame, way) {
                 Ok(Some(landing)) => return Ok(landing.frame),
                 // Going on from there is better than nothing.
                 Ok(None) => outcome = Ok(frame),
@@ -324,9 +331,23 @@ impl AudioReader for FfmpegReader {
         }
         outcome
     }
+}
+
+impl AudioReader for FfmpegReader {
+    fn info(&self) -> &MediaInfo {
+        &self.info
+    }
+
+    fn seek(&mut self, frame: u64) -> Result<u64, MediaError> {
+        self.go(frame, Way::Seek)
+    }
+
+    fn resume(&mut self, frame: u64) -> Result<u64, MediaError> {
+        self.go(frame, Way::Resume)
+    }
 
     fn seek_near(&mut self, frame: u64) -> Result<Landing, MediaError> {
-        match self.land(frame as i64 - self.preroll, frame, Aim::Near) {
+        match self.land(frame as i64 - self.preroll, frame, Way::SeekNear) {
             Ok(Some(landing)) => Ok(landing),
             Err(error @ MediaError::Io(_)) => Err(error),
             // What is there is not what was expected. Everything else is tried to get to the right place.

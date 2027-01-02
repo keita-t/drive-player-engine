@@ -20,7 +20,7 @@ use crate::{
     engine::Config,
     media::{Aim, ByteSource, Item, Length, MediaError, MediaInfo, Seeking},
     output::{OutputError, StreamSpec},
-    recorder::{Cue, Landed, Order, Orders, Voice, Written},
+    recorder::{Cue, Landed, Order, Orders, Voice, Way, Written},
     tape::{Cut, Edition, TapeEditor, TapeWriter},
     time::{duration_to_frames, frames_to_duration},
 };
@@ -253,10 +253,13 @@ struct Track {
     length: Option<Duration>,
     /// Whether that is its length, and not an estimate that it may outlast.
     length_is_exact: bool,
-    /// The position its sound on the tape begins with, how close to that it has to begin, and whether it is only about right.
+    /// The position its sound on the tape begins with, as the reader counts, and how the reader gets there.
     entry: Duration,
-    aim: Aim,
+    way: Way,
+    /// Whether the reader counts from an estimate. Then where it came to the end, once it has: as the media says how long it is, that
+    /// shows how far off all positions were.
     is_estimated: bool,
+    counted: Option<Duration>,
     /// Whether that was chosen after the item was given, so that the item's own start does not count any more.
     sought: bool,
     /// The tape frame its sound begins on, once that is settled.
@@ -271,8 +274,9 @@ impl Track {
         let mut track = Self {
             id,
             entry: item.start,
-            aim: item.aim,
+            way: Way::Seek(item.aim),
             is_estimated: false,
+            counted: None,
             item,
             cancel: Cancel::default(),
             stage: Stage::Closed,
@@ -291,7 +295,7 @@ impl Track {
     /// Whether its entry will only be about right, for all that is known before anyone went there.
     fn may_be_estimated(&self) -> bool {
         let can_be = |info: &Arc<MediaInfo>| matches!(info.seeking, Seeking::ReadThrough { estimate: Some(_) });
-        self.aim == Aim::Near && !self.entry.is_zero() && self.info.as_ref().is_none_or(can_be)
+        self.way == Way::Seek(Aim::Near) && !self.entry.is_zero() && self.info.as_ref().is_none_or(can_be)
     }
 
     fn open(&mut self) -> Open {
@@ -309,25 +313,34 @@ impl Track {
         track
     }
 
-    /// As [`closed`](Self::closed), but to begin at `position`, which is where it is.
+    /// As [`closed`](Self::closed), but to begin at `position`, which is where it is as far as it is shown.
     fn closed_at(&self, position: Duration) -> Self {
         let mut track = self.closed();
-        track.entry = position;
-        track.is_estimated = self.is_estimated;
+        track.entry = self.shown(position);
+        track.is_estimated = self.is_estimated && self.counted.is_none();
         track.sought = true;
         track.started = self.started;
         track
     }
 
-    /// The position in the media that lies on tape frame `frame`.
+    /// The position in the media that lies on tape frame `frame`, as the reader counts. That is where to go on from.
     fn position(&self, frame: u64, rate: u32) -> Duration {
         let Some(from) = self.from else { return self.entry };
         let until = self.end.as_ref().map_or(u64::MAX, |end| end.until);
         let position = self.entry + frames_to_duration(frame.min(until).saturating_sub(from), rate);
         // Once it is counted, the length also holds for an entry that turned out to lie past it. Until then it is only what
         // the media states, and what can be heard is there whatever that is.
-        let is_counted = self.end.as_ref().is_some_and(|end| end.failure.is_none());
-        if is_counted || self.is_estimated { self.within(position) } else { position }
+        let is_counted = !self.is_estimated && self.end.as_ref().is_some_and(|end| end.failure.is_none());
+        if is_counted { self.within(position) } else { position }
+    }
+
+    /// What is said of a `position` that the reader has counted: if from an estimate, with what is known about that.
+    fn shown(&self, position: Duration) -> Duration {
+        match (self.is_estimated, self.counted, self.length) {
+            (true, Some(counted), Some(length)) => self.within((position + length).saturating_sub(counted)),
+            (true, ..) => self.within(position),
+            _ => position,
+        }
     }
 
     /// `position`, or the end of the media if that is known to come before it.
@@ -460,15 +473,16 @@ impl Session {
         self.tick(now);
         let current = self.current(playing)?;
         current.entry = current.within(to);
-        current.aim = aim;
+        current.way = Way::Seek(aim);
+        current.counted = None;
         current.is_estimated = current.may_be_estimated();
         current.sought = true;
-        let to = current.entry;
+        let (to, way) = (current.entry, current.way);
         self.start_over();
         let (Some(current), cut) = (&mut self.current, self.deck.as_ref().map(|deck| deck.cut)) else { return Ok(()) };
         match (&mut current.stage, cut) {
-            (Stage::Recording, Some(cut)) => self.orders.push(Order::Seek { to, aim, cut }),
-            (Stage::Open(voice), _) => voice.start_at(to, aim),
+            (Stage::Recording, Some(cut)) => self.orders.push(Order::Seek { to, way, cut }),
+            (Stage::Open(voice), _) => voice.start_at(to, way),
             // `attach` and `opened` go by the entry.
             (Stage::Recording | Stage::Opening, _) => {}
             // It had failed. The recorder lets go of everything when it gets the new voice.
@@ -495,7 +509,8 @@ impl Session {
         let current = self.current.as_ref();
         let at = |frame: fn(&Deck) -> u64| {
             let Some(current) = current else { return Duration::ZERO };
-            self.deck.as_ref().map_or(current.entry, |deck| current.position(frame(deck), deck.spec.sample_rate))
+            let deck = self.deck.as_ref();
+            current.shown(deck.map_or(current.entry, |deck| current.position(frame(deck), deck.spec.sample_rate)))
         };
         let advancing = self.sounding
             && self
@@ -504,14 +519,20 @@ impl Session {
                 .zip(current)
                 .is_some_and(|(deck, current)| current.from.is_some_and(|from| deck.head.is_advancing_from(from)));
         let position = at(|deck| deck.head.heard());
+        // An estimate can be past the end that the media states. Then it is shown to be there, and stays until it is put right.
+        let is_held = current.zip(self.deck.as_ref()).is_some_and(|(current, deck)| {
+            current.is_estimated
+                && current.counted.is_none()
+                && current.position(deck.head.heard(), deck.spec.sample_rate) > position
+        });
         Snapshot {
             taken_at: now,
             playing: current.map(|current| current.id),
             phase: self.phase,
             play_requested: self.play_requested,
             position,
-            is_estimated: current.is_some_and(|current| current.is_estimated),
-            advancing,
+            is_estimated: current.is_some_and(|current| current.is_estimated && current.counted.is_none()),
+            advancing: advancing && !is_held,
             buffered: at(|deck| deck.tape.written()),
             // An estimate that has been overtaken is at least this much.
             duration: current.and_then(|current| current.length).map(|length| length.max(position)),
@@ -542,7 +563,7 @@ impl Session {
                 track.info = Some(info.clone());
                 track.is_estimated = voice.is_estimated();
                 if track.sought {
-                    voice.start_at(track.within(track.entry), track.aim);
+                    voice.start_at(track.within(track.entry), track.way);
                     track.is_estimated = track.may_be_estimated();
                 }
                 track.entry = voice.start();
@@ -572,7 +593,9 @@ impl Session {
         let mut tracks = [&mut self.current, &mut self.next].into_iter().flatten();
         let Some(track) = tracks.find(|track| track.id == landed.id) else { return };
         if edition == Some(landed.edition) {
+            // From here on the reader counts, and that is how it finds any of it again.
             track.is_estimated = landed.is_estimated;
+            track.way = Way::Resume;
         }
         // This is about the media, and holds even if the sound is wanted from somewhere else by now.
         if let Some(info) = track.info.as_mut().filter(|info| info.seeking != landed.seeking) {
@@ -608,11 +631,7 @@ impl Session {
         };
         match track.length.filter(|_| track.length_is_exact) {
             _ if failed => {}
-            // It was counted from an estimate. So that is what was wrong, by as much as it is now.
-            Some(length) if track.is_estimated => {
-                track.entry = (track.entry + length).saturating_sub(end);
-                track.is_estimated = false;
-            }
+            Some(_) if track.is_estimated => track.counted = Some(end),
             _ if track.is_estimated => {}
             _ => {
                 track.length = Some(end);
@@ -656,7 +675,7 @@ impl Session {
         if let Some(current) = &mut self.current {
             current.from = Some(cut.frame);
             if matches!(current.stage, Stage::Recording) {
-                self.orders.push(Order::Seek { to: current.entry, aim: current.aim, cut });
+                self.orders.push(Order::Seek { to: current.entry, way: current.way, cut });
             }
         }
         self.record_current();
@@ -735,6 +754,14 @@ impl Session {
     #[cfg(test)]
     pub fn taken(&self) -> u64 {
         self.deck.as_ref().map_or(0, |deck| deck.tape.claimed())
+    }
+
+    /// The position of the current playing as its reader counts, whether that is from an estimate, and whether the reader has gone
+    /// there.
+    #[cfg(test)]
+    pub fn counted_position(&self) -> Option<(Duration, bool, bool)> {
+        let current = self.current.as_ref()?;
+        Some((self.position(), current.is_estimated, current.way == Way::Resume))
     }
 
     /// How many frames of the tape have been heard, if the listener is in the current item.

@@ -29,13 +29,22 @@ use crate::{
 /// the two rates, which is less than this for any rate there is.
 pub(crate) const FIRST_MOMENTS: Duration = Duration::from_millis(10);
 
+/// How a voice gets to the frame its sound is to begin with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Way {
+    /// The listener wants to go there.
+    Seek(Aim),
+    /// It was there before, and goes on from it. This is the number the frame had then ([`AudioReader::resume`]).
+    Resume,
+}
+
 /// The opened media of one playing.
 pub(crate) struct Voice {
     pub id: PlayingId,
     reader: Box<dyn AudioReader>,
-    /// The frame of the media its sound on the tape begins with, and how close to that it has to begin.
+    /// The frame of the media its sound on the tape begins with, and how to get there.
     start: u64,
-    aim: Aim,
+    way: Way,
     /// Whether the frames are counted from an estimate.
     is_estimated: bool,
     /// The next frame to be read.
@@ -53,14 +62,14 @@ impl Voice {
         let mut landing = Landing { frame: 0, is_estimated: false };
         // An estimate does not tell. Then only going there does.
         if wanted > 0 && !matches!(info.length, Length::Exact(length) if wanted >= length) {
-            landing = go(&mut *reader, wanted, aim)?;
+            landing = seek(&mut *reader, wanted, aim)?;
             // That an estimate led past the end does not say that the start lies there.
             if landing.frame < wanted && !landing.is_estimated {
                 landing.frame = reader.seek(0)?;
             }
         }
-        let Landing { frame: start, is_estimated } = landing;
-        let mut voice = Self { id, reader, start, aim, is_estimated, at: start, first: VecDeque::new(), then: None };
+        let (Landing { frame: start, is_estimated }, way) = (landing, Way::Resume);
+        let mut voice = Self { id, reader, start, way, is_estimated, at: start, first: VecDeque::new(), then: None };
         voice.read_first_moments();
         Ok(voice)
     }
@@ -99,7 +108,11 @@ impl Voice {
     fn rewind(&mut self) -> Result<(), MediaError> {
         self.first.clear();
         self.then = None;
-        let landing = go(&mut *self.reader, self.start, self.aim)?;
+        let (is_estimated, reader) = (self.is_estimated, &mut *self.reader);
+        let landing = match self.way {
+            Way::Seek(aim) => seek(reader, self.start, aim)?,
+            Way::Resume => Landing { frame: reader.resume(self.start)?, is_estimated },
+        };
         self.start = landing.frame;
         self.is_estimated = landing.is_estimated;
         self.at = self.start;
@@ -120,20 +133,21 @@ impl Voice {
         frames_to_duration(self.start, self.info().sample_rate)
     }
 
-    /// Lets its sound begin at `start`, or close to it. The reader follows when it is next to be written.
-    pub fn start_at(&mut self, start: Duration, aim: Aim) {
+    /// Lets its sound begin at `start`. The reader follows when it is next to be written.
+    pub fn start_at(&mut self, start: Duration, way: Way) {
         self.start = duration_to_frames(start, self.info().sample_rate);
-        self.aim = aim;
+        self.way = way;
     }
 
-    /// Whether the reader has to go somewhere for the sound to begin where it should.
+    /// Whether the reader has to go somewhere for the sound to begin where it should. To one who seeks, a number that was counted from
+    /// an estimate does not say that it is there.
     fn is_elsewhere(&self) -> bool {
-        self.at != self.start || self.is_estimated && self.aim == Aim::Exact
+        self.at != self.start || self.is_estimated && self.way != Way::Resume
     }
 }
 
 /// Has `reader` go to `frame`.
-fn go(reader: &mut dyn AudioReader, frame: u64, aim: Aim) -> Result<Landing, MediaError> {
+fn seek(reader: &mut dyn AudioReader, frame: u64, aim: Aim) -> Result<Landing, MediaError> {
     match aim {
         Aim::Exact => reader.seek(frame).map(|frame| Landing { frame, is_estimated: false }),
         Aim::Near => reader.seek_near(frame),
@@ -159,7 +173,7 @@ pub(crate) enum Order {
     /// Write the current voice from another position, and let go of the one after it.
     Seek {
         to: Duration,
-        aim: Aim,
+        way: Way,
         cut: Cut,
     },
     /// The current voice has been written to its end, and this one follows it. `cut` is at the seam, or wherever the output
@@ -305,11 +319,13 @@ struct Part {
     /// The voice has to be rewound before it can be read: its reader is somewhere else, or nobody knows where, because it
     /// failed.
     astray: bool,
+    /// Whether the session knows how it has come to where it begins.
+    is_told: bool,
 }
 
 impl Part {
     fn new(voice: Voice) -> Self {
-        Self { voice, mixer: Mixer::Pass, seam: None, astray: false }
+        Self { voice, mixer: Mixer::Pass, seam: None, astray: false, is_told: false }
     }
 
     /// Gets ready to be written from its start.
@@ -317,15 +333,17 @@ impl Part {
         self.mixer = Mixer::new(&self.voice.info().speakers, channels);
         self.seam = None;
         self.astray |= self.voice.is_elsewhere();
+        self.is_told = false;
         self.voice.at = self.voice.start;
     }
 
-    /// Has the reader go to where the voice begins, if it is somewhere else. Says whether it was.
+    /// Has the reader go to where the voice begins, if it is somewhere else. Says whether that is news to the session.
     fn find_beginning(&mut self) -> Result<bool, MediaError> {
         if self.astray {
             self.voice.rewind()?;
+            self.astray = false;
         }
-        Ok(std::mem::take(&mut self.astray))
+        Ok(!std::mem::replace(&mut self.is_told, true))
     }
 
     /// As [`AudioReader::read`], from where the voice begins.
@@ -472,11 +490,11 @@ impl Recorder {
                 self.next = None;
                 self.begin(Turn::Current);
             }
-            Order::Seek { to, aim, cut } => {
+            Order::Seek { to, way, cut } => {
                 self.start_over(cut);
                 self.next = None;
                 if let Some(current) = &mut self.current {
-                    current.voice.start_at(to, aim);
+                    current.voice.start_at(to, way);
                     self.begin(Turn::Current);
                 }
             }

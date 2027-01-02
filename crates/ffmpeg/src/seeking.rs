@@ -885,7 +885,7 @@ mod tests {
         assert!(is_estimated && off != 0);
 
         // Once it is known how far off it was, that stretch counts as well, for exact seeks too. What comes before it does as ever.
-        input.settle(-off * (all[1].timestamp - all[0].timestamp));
+        input.note_error(-off * (all[1].timestamp - all[0].timestamp));
         for (to, is_near) in [(place + 20, true), (place + 90, false), (300, false), (place + 30, false), (4_060, true)]
         {
             assert_eq!(go(&mut input, to, is_near), (false, 0, to));
@@ -1000,6 +1000,58 @@ mod tests {
             }
         }
         assert!(was_off);
+    }
+
+    #[test]
+    fn what_was_read_from_an_estimate_is_found_again_by_the_numbers_it_had() {
+        let bytes = &all_variable()[1];
+        let mut reader = FfmpegOpener.open(Watched::new(bytes), bytes.len() as u64).unwrap();
+        let Length::Exact(length) = reader.info().length else { panic!() };
+        let channels = reader.info().speakers.len();
+        let read = |reader: &mut dyn AudioReader, frames: u64| {
+            let (mut samples, mut block) = (Vec::new(), PcmBlock::default());
+            while samples.len() < frames as usize * channels && reader.read(&mut block).unwrap() {
+                samples.extend_from_slice(&block.samples);
+            }
+            samples
+        };
+        // Close to the end, so that all of it is read, and the reader knows by then how far off it was.
+        let target = length * 97 / 100;
+        assert_eq!(reader.seek_near(target).unwrap(), Landing { frame: target, is_estimated: true });
+        let all = read(&mut *reader, length);
+        let heard = (all.len() / channels) as u64;
+        let end = target + heard;
+        assert_ne!(end, length, "it is off");
+        for back in [heard - 1, heard / 2, 3_000, 1] {
+            assert_eq!(reader.resume(end - back).unwrap(), end - back);
+            assert!(
+                read(&mut *reader, length) == all[all.len() - back as usize * channels..],
+                "{back} frames before the end"
+            );
+        }
+        // There is nothing behind it, by the same numbers.
+        assert_eq!(reader.resume(end).unwrap(), end);
+        assert!(read(&mut *reader, 1).is_empty());
+        // To someone who seeks, the numbers are what they should have been.
+        let landing = reader.seek_near(length - 3_000).unwrap();
+        assert_eq!(landing, Landing { frame: length - 3_000, is_estimated: false });
+        assert!(read(&mut *reader, length) == all[all.len() - 3_000 * channels..]);
+        // And from then on they are for everyone.
+        assert_eq!(reader.resume(length - 2_000).unwrap(), length - 2_000);
+        assert!(read(&mut *reader, length) == all[all.len() - 2_000 * channels..]);
+
+        // That is so for an exact seek as well, if it is the first one after that.
+        let mut reader = FfmpegOpener.open(Watched::new(bytes), bytes.len() as u64).unwrap();
+        reader.seek_near(target).unwrap();
+        let all = read(&mut *reader, length);
+        assert_eq!(reader.seek(length - 3_000).unwrap(), length - 3_000);
+        assert!(read(&mut *reader, length) == all[all.len() - 3_000 * channels..]);
+
+        // Without an estimate there is no difference.
+        reader.seek(length / 10).unwrap();
+        let all = read(&mut *reader, 9_000);
+        assert_eq!(reader.resume(length / 10 + 4_000).unwrap(), length / 10 + 4_000);
+        assert!(read(&mut *reader, 3_000).iter().zip(&all[4_000 * channels..]).all(|(a, b)| a == b));
     }
 
     #[test]

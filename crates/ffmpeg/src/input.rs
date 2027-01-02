@@ -207,8 +207,8 @@ unsafe extern "C" fn seek(cursor: *mut c_void, offset: i64, whence: c_int) -> i6
 struct Estimate {
     /// How much later that is than the time the packets are said to have.
     offset: i64,
-    /// Whether that time is known to be right by now.
-    is_settled: bool,
+    /// How much later the packets should be said to be, once that is known. What was said stays as it is until the next seek.
+    error: Option<i64>,
 }
 
 /// A media opened by FFmpeg, and the audio stream of it that is played.
@@ -600,7 +600,8 @@ impl Input {
         // There is nothing before the first packet, and some demuxers refuse to look for it.
         let beginning = self.beginning.unwrap_or(i64::MIN);
         let timestamp = timestamp.max(beginning);
-        self.estimate = self.estimate.filter(|estimate| estimate.is_settled);
+        self.correct_estimate();
+        self.estimate = self.estimate.filter(|estimate| estimate.error.is_some());
         self.is_within_estimate = false;
         if let Some(estimate) = self.estimate
             && self
@@ -636,8 +637,9 @@ impl Input {
     }
 
     /// As [`seek`](Self::seek), but to about `timestamp`, if that could only be found by reading everything before it. Says whether
-    /// that is so. Then the packets have timestamps that go on from there, and keep them if they are sought like this again.
+    /// that is so. Then the packets have timestamps that go on from there.
     pub fn seek_near(&mut self, timestamp: i64) -> Result<bool, MediaError> {
+        self.correct_estimate();
         let entry = self.contents.as_ref().and_then(|contents| {
             let packet = (timestamp - self.beginning().unwrap_or(0)).max(0) / self.duration;
             contents.before(packet as u64).map(|entry| (entry, contents.packets_between_entries()))
@@ -649,7 +651,7 @@ impl Input {
             self.known_before(offset + timestamp).is_some_and(|known| known.timestamp >= offset + timestamp - reach)
         };
         if let Some(estimate) = self.estimate.filter(|estimate| is_known(estimate.offset)) {
-            return self.go_within(estimate, timestamp).map(|()| !estimate.is_settled);
+            return self.go_within(estimate, timestamp).map(|()| estimate.error.is_none());
         }
         // Nor is it worth an error if the right place is about as far as the next read goes.
         if is_known(0) || self.is_near(place, timestamp) {
@@ -665,10 +667,18 @@ impl Input {
             return self.seek(timestamp).map(|()| false);
         };
         self.estimates += 1;
-        let estimate = Estimate { offset: self.estimates * APART, is_settled: false };
+        let estimate = Estimate { offset: self.estimates * APART, error: None };
         self.estimate = Some(estimate);
         self.add_place((place + at as u64) as i64, estimate.offset + self.timestamp_of(packet));
         self.go_within(estimate, timestamp).map(|()| true)
+    }
+
+    /// Goes back to what was read since the last seek, by the timestamp it had then.
+    pub fn resume(&mut self, timestamp: i64) -> Result<(), MediaError> {
+        match self.estimate.filter(|_| self.is_within_estimate) {
+            Some(estimate) => self.go_within(estimate, timestamp),
+            None => self.seek(timestamp),
+        }
     }
 
     /// Whether what is read is in a stretch that an estimate led to.
@@ -676,11 +686,17 @@ impl Input {
         self.is_within_estimate
     }
 
-    /// The timestamps of the stretch that an estimate led to should have been later by this much. From now on they are.
-    pub fn settle(&mut self, later: i64) {
+    /// Takes note of how much later the timestamps should have been in the stretch that an estimate led to. They are from the next
+    /// seek on.
+    pub fn note_error(&mut self, later: i64) {
         if let Some(estimate) = &mut self.estimate {
-            estimate.offset -= later;
-            estimate.is_settled = true;
+            estimate.error = Some(later);
+        }
+    }
+
+    fn correct_estimate(&mut self) {
+        if let Some(Estimate { offset, error: Some(error) }) = &mut self.estimate {
+            *offset -= std::mem::take(error);
         }
     }
 
