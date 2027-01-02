@@ -110,7 +110,7 @@ scripts/coverage.sh
 | Linux ARM64 | `test`、`model`。Android と同じ CPU の種類で確かめる |
 | Linux x86-64、対応する最も古い Rust | `test` |
 
-カバレッジは [coverage.yml](../../.github/workflows/coverage.yml) が測り、[Codecov](https://app.codecov.io/github/keita-t/drive-player-engine-core)
+カバレッジは [coverage.yml](../../.github/workflows/coverage.yml) が測り、[Codecov](https://app.codecov.io/github/keita-t/drive-player-engine)
 へ送る。Codecov の判定は参考として表示するだけで、CI の成否には影響しない。送信には、リポジトリの secret `CODECOV_TOKEN` を使う。
 
 Rust の版は workflow で固定している。上げるときは、両方の workflow、[Dockerfile](../../.devcontainer/Dockerfile)、`Cargo.toml` の

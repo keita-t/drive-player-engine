@@ -146,7 +146,7 @@ TOC による推定を使った後で、裏で正確な位置を数え、分か�
 Status: 前提待ち（2027-01-02）
 Decision needed: 当てはまるファイルを DrivePlayer で実際に使うか。使うなら、待ち時間がどれだけ問題になるか
 Related: [seek で読む量](architecture/media.md#seek-で読む量)
-Trace: [PR #3](https://github.com/keita-t/drive-player-engine-core/pull/3)
+Trace: [PR #3](https://github.com/keita-t/drive-player-engine/pull/3)
 
 ## Points of Concern
 
@@ -179,7 +179,7 @@ Trace: `issue-or-change-id`
 マーク: *DrivePlayer への組み込み後に確認（2027-01-01）*
 Status: 追跡中
 Related: [再生の進行](architecture/playback.md#状態)
-Trace: [PR #1](https://github.com/keita-t/drive-player-engine-core/pull/1)
+Trace: [PR #1](https://github.com/keita-t/drive-player-engine/pull/1)
 
 ### 推定での移動を、実際の曲で確かめていない
 

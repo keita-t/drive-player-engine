@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.96"
 publish = false
 license = "LGPL-2.1-or-later"
-repository = "https://github.com/keita-t/drive-player-engine-core"
+repository = "https://github.com/keita-t/drive-player-engine"
 
 [workspace.dependencies]
 drive-player-engine = { path = "crates/engine" }
