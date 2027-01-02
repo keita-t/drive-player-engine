@@ -8,7 +8,7 @@ use std::{
 
 use drive_player_engine::{
     AudioOutput, AudioReader, AudioStream, ByteOrigin, ByteSource, Config, Engine, Event, Item, Length, MediaError,
-    MediaInfo, MediaOpener, OutputAlarm, OutputError, PcmBlock, Phase, SoundSource, Speaker, StreamSpec,
+    MediaInfo, MediaOpener, OutputAlarm, OutputError, PcmBlock, Phase, Seeking, SoundSource, Speaker, StreamSpec,
 };
 
 /// Bytes and media that are never there. Before it is opened, an item needs an output already.
@@ -121,6 +121,7 @@ impl MediaOpener for Counting {
             bits_per_sample: None,
             bit_rate: None,
             length: Length::Exact(10 * u64::from(RATE)),
+            seeking: Seeking::Direct,
         };
         Ok(Box::new(Counter { info, at: 0 }))
     }

@@ -22,7 +22,7 @@ use std::{
 use crate::{
     clock::HeardClock,
     engine::Config,
-    media::{AudioReader, ByteOrigin, ByteSource, Item, Length, MediaError, MediaInfo, PcmBlock, Speaker},
+    media::{AudioReader, ByteOrigin, ByteSource, Item, Length, MediaError, MediaInfo, PcmBlock, Seeking, Speaker},
     output::{OutputAlarm, OutputError, SoundSource, StreamSpec, Volume},
     recorder::{Cue, Director, FIRST_MOMENTS, Orders, Recorder, Step, Voice, Written},
     session::{DeviceStep, Event, NotCurrent, Open, Phase, PlayingId, Session, Snapshot},
@@ -184,6 +184,7 @@ impl TestReader {
             bits_per_sample: None,
             bit_rate: None,
             length: media.stated.unwrap_or(Length::Exact(media.frames)),
+            seeking: Seeking::Direct,
         };
         Self { media, bytes, playing, awaited, info, at: 0, lost: false }
     }

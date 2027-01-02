@@ -13,6 +13,7 @@ use crate::{
     input::Input,
     numbering::{Beginning, Numbering, Run},
     samples,
+    seeking::seeking,
 };
 
 /// Opens media with FFmpeg.
@@ -88,6 +89,7 @@ impl FfmpegReader {
                 .into_iter()
                 .find_map(|rate| u64::try_from(rate).ok().filter(|rate| *rate > 0)),
             length: length(&input, &numbering, sample_rate),
+            seeking: seeking(&input),
             codec: codec.clone(),
         };
         let preroll = preroll(&codec).max(parameters.seek_preroll.into());

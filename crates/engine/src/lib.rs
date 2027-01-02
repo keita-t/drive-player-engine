@@ -46,7 +46,7 @@ mod time;
 pub use engine::{Config, Engine};
 pub use file::LocalFile;
 pub use media::{
-    AudioReader, ByteOrigin, ByteSource, Item, Length, MediaError, MediaInfo, MediaOpener, PcmBlock, Speaker,
+    AudioReader, ByteOrigin, ByteSource, Item, Length, MediaError, MediaInfo, MediaOpener, PcmBlock, Seeking, Speaker,
 };
 pub use output::{AudioOutput, AudioStream, OutputAlarm, OutputError, SoundSource, StreamSpec};
 pub use session::{Event, NotCurrent, Phase, PlaybackError, PlayingId, Snapshot};

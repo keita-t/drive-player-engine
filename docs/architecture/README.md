@@ -70,6 +70,9 @@ flowchart TB
 起きたことは `Event` として、エンジンのスレッドから起きた順に一つずつ通知する。位置は絶えず変わるため通知せず、知りたいときに
 `snapshot` を読む。`Snapshot::advancing` が真の間は位置が実時間で進むので、毎回読み直さなくても表示できる。
 
+曲が開けると、その形式、長さ、離れた位置へ移動するときに[読む量](media.md#seek-で読む量)などが `MediaInfo` として分かる。`Event::Opened` で通知し、
+その後は `Snapshot::info` からも読める。
+
 ## 持たないもの
 
 - 再生リスト、shuffle、repeat、再開位置の記憶
