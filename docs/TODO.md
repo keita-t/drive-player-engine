@@ -106,36 +106,6 @@ Constraints:
 
 Status: 未着手
 
-### 長く再生した後も、索引のある Matroska の seek を速く保つ
-
-`MediaInfo::seeking` が `Direct` と答える Matroska でも、数十分続けて再生すると、離れた位置への seek で読む量が増えていく。着く位置は正しい。FFmpeg が、
-読んだ packet の場所をファイルの索引と同じ表に加え、いっぱいになるたびに 1 つおきに捨てるためである。まだ読んでいない範囲の索引も、一緒に減る。
-
-5 秒ごとの索引がある 3 時間、213 MB の AAC で、3 か所へ続けて seek したときの読み取り:
-
-| 再生した時間 | 最大の読み取り | 3 回の後の答え |
-|---|---|---|
-| 0〜15 分 | 2 回、128 KB | `Direct` |
-| 30 分 | 7 回、448 KB | `Direct` |
-| 60 分 | 38 回、2.4 MB | `ReadThrough` |
-| 90 分 | 593 回、38 MB | `ReadThrough` |
-
-選択肢:
-
-- **索引の場所を別に持ち、seek の前に覚え直させる（推奨）。** 推定で着いた場所の扱い（[推定で移動する MP3](architecture/media.md#推定で移動する-mp3)）と
-  同じ方法である。索引は 1 時間あたり 720 個、約 17 KB で済む。
-- **覚える数の上限を上げる。** 設定を一つ変えるだけで、`ReadThrough` のファイルで一度読んだ範囲が忘れられることも防げる。packet 1 個あたり 24 バイトを
-  使い、10 時間の MP3 では約 33 MB になる。
-
-Acceptance:
-
-- [ ] 索引のある Matroska を 2 時間再生した後でも、離れた位置への最初の seek で読む量が、開いた直後と変わらない
-- [ ] 答えが `Direct` のまま変わらない
-
-Status: 未着手（2027-01-02）
-Related: [seek で読む量](architecture/media.md#seek-で読む量)
-Trace: [PR #8](https://github.com/keita-t/drive-player-engine/pull/8)
-
 ## Unresolved Design Concerns
 
 <!--
