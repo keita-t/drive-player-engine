@@ -515,8 +515,7 @@ impl Input {
         self.first.copy_from_slice(unsafe { slice::from_raw_parts(first.data, 4) });
         self.duration = first.duration;
         // FFmpeg has just read the tag, which is right before the first packet. What comes before that may be a large picture.
-        // SAFETY: as in `size`.
-        let (start, bytes) = unsafe { (*self.cursor).opening.before(place, LONGEST_TAG) };
+        let (start, bytes) = self.kept_before(place, LONGEST_TAG);
         self.contents = Contents::find(&bytes, start).filter(|contents| contents.is_within(self.size()));
         Ok(())
     }
@@ -541,6 +540,13 @@ impl Input {
     /// Whether the place of every packet can be calculated, for all that is known.
     pub fn is_steady(&self) -> bool {
         self.steady.is_some()
+    }
+
+    /// Up to `most` of the bytes right before `place`, as far as they are still there from opening the media, and where they begin.
+    /// Nothing is read for this.
+    pub fn kept_before(&self, place: u64, most: u64) -> (u64, Vec<u8>) {
+        // SAFETY: as in `size`.
+        unsafe { (*self.cursor).opening.before(place, most) }
     }
 
     /// How many bytes there are in all.
