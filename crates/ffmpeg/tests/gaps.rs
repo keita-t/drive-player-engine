@@ -418,6 +418,35 @@ fn what_is_too_much_on_the_last_page_is_not_heard() {
     }
 }
 
+/// The last page says when it ends, but not how much of it is only padding. With a gap before it nobody can tell one from the other:
+/// the padding is heard, and the silence is shorter by as much.
+#[test]
+fn a_gap_before_the_last_page_hides_its_padding() {
+    const GAP: usize = 50_000;
+    for (file, delay, packet) in [
+        ("opus-a.opus", 312, 960),
+        ("opus-long.opus", 312, 960),
+        ("vorbis-a.ogg", 0, 1_024),
+        ("vorbis-long.ogg", 0, 1_024),
+    ] {
+        let mut pages = 0;
+        change_pages(fixture(file), |_, _| pages += 1);
+        let (sound, gap) =
+            (read_all(&mut *reader(&fixture(file))).unwrap(), between_pages(file, pages - 1, delay, GAP));
+        for (bytes, case) in both(&gap.bytes, file) {
+            assert_eq!(reader(&bytes).info().length, Length::Exact((sound.len() / 2 + GAP) as u64), "{case}");
+            // What is heard is the same after a seek.
+            let heard = heard(&bytes, &case);
+            assert_eq!(heard.len(), sound.len() + 2 * GAP, "{case}");
+            let (before, after) = sound.split_at(2 * gap.at);
+            assert!(heard[..before.len()] == *before, "{case}");
+            let silence = heard[before.len()..].windows(after.len()).position(|heard| heard == after);
+            let padding = GAP - silence.unwrap_or_else(|| panic!("{case}: the last page is missing")) / 2;
+            assert!((1..packet).contains(&padding), "{case}: {padding} frames");
+        }
+    }
+}
+
 /// Where timestamps are rather wrong than right, what there is follows each other.
 #[test]
 fn not_every_timestamp_is_believed() {
