@@ -11,6 +11,7 @@
 4. [直近実装のレビュー](IMPLEMENTATION_REVIEW.md) — 最後に完了した実装の事実、判断、残存要件
 5. [TODO](TODO.md) — 着手対象と設計上の懸念。見送った項目は [保留記録](DEFERRED.md) を参照
 6. [アーキテクチャ概要](architecture/README.md) — 境界、依存方向、主要データフロー
+7. [約束](architecture/contract.md) — エンジンが約束すること、認めている例外、指摘の判断手順
 
 自律的な実行が必要な場合:
 
@@ -24,9 +25,9 @@
 |---|---|
 | 実装・不具合修正 | [文書更新ルール](DOCUMENTATION_UPDATE_RULES.md)、[アーキテクチャ概要](architecture/README.md)、[セットアップと検証](setup/README.md) |
 | 自律的な開発サイクルの実行 | [開発サイクル](DEVELOPMENT_CYCLE.md#自律的に実行する場合)、[TODO](TODO.md)、[文書更新ルール](DOCUMENTATION_UPDATE_RULES.md) |
-| 構造・仕様の確認、設計変更 | [アーキテクチャ概要](architecture/README.md)、[未解決の設計論点](TODO.md#unresolved-design-concerns)、[完了記録](RESOLVED.md) |
+| 構造・仕様の確認、設計変更 | [アーキテクチャ概要](architecture/README.md)、[約束](architecture/contract.md)、[未解決の設計論点](TODO.md#unresolved-design-concerns)、[完了記録](RESOLVED.md) |
 | 開発環境の準備・ビルド・テスト・運用 | [セットアップと検証](setup/README.md) |
-| 直近変更のレビュー・指摘への対応 | [直近実装のレビュー](IMPLEMENTATION_REVIEW.md)、[アーキテクチャ概要](architecture/README.md)、[セットアップと検証](setup/README.md)。自律実行時は[差分レビュー](DEVELOPMENT_CYCLE.md#5-検証リファクタリング差分レビューを行う) |
+| 直近変更のレビュー・指摘への対応 | [直近実装のレビュー](IMPLEMENTATION_REVIEW.md)、[指摘の判断](architecture/contract.md#指摘や新しい機能の判断)、[アーキテクチャ概要](architecture/README.md)、[セットアップと検証](setup/README.md)。自律実行時は[差分レビュー](DEVELOPMENT_CYCLE.md#5-検証リファクタリング差分レビューを行う) |
 | 着手中の作業・backlog・追跡すべき懸念の管理 | [TODO](TODO.md)、[TODO の更新](DOCUMENTATION_UPDATE_RULES.md#todo-の更新) |
 | 実装の見送り・再検討 | [保留記録](DEFERRED.md)、[TODO](TODO.md)、[保留記録の更新](DOCUMENTATION_UPDATE_RULES.md#保留記録の更新) |
 | 実装完了時の文書とレビュー記録の更新 | [文書更新ルール](DOCUMENTATION_UPDATE_RULES.md)、[直近実装のレビュー更新](DOCUMENTATION_UPDATE_RULES.md#直近実装のレビュー更新)、[直近実装のレビュー](IMPLEMENTATION_REVIEW.md) |

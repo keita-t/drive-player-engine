@@ -59,19 +59,6 @@ Android などで、デコードを音声 DSP に任せ、CPU を長く眠らせ
 Revisit when: 画面を消した再生の電力が、デコードのまとめ処理では足りないと分かったとき
 Related: [電力](architecture/playback.md#電力)
 
-### つなげた Ogg の長さと seek
-
-Ogg は、完結したファイルをそのまま後ろにつなげてよい（chained）。ネットラジオの録音などに現れる。先頭と末尾の page を比べて見分け、部分ごとに
-別のファイルとして開けば、長さ、継ぎ目、seek をほかの形式と同じ条件で扱える。
-
-見分けるには、Ogg を開くたびに読み取りが二回増える。珍しいファイルのために、通常の Ogg すべてに負担をかけることになるため見送った。特定の
-形式だけの分岐も増やさない。受容した制約は、長さの表示が最後の部分だけになること、seek の先が、最初の部分の中ではその部分で終わり、次の部分に
-入った後はその部分の中になることである。
-
-Revisit when: つなげた Ogg を実際に再生する需要が出たとき、または読み取りを増やさずに見分けられるとき
-Related: [対応形式](architecture/media.md#対応形式)
-Trace: [PR #1](https://github.com/keita-t/drive-player-engine-core/pull/1)（commit `8b1fca7` の `chain.rs` に実装例がある）
-
 ### 対応しない音声形式
 
 ExoPlayer が扱う音声形式のうち、次のものは鳴らせない。どれも `components.txt` への追加だけでは足りない。
