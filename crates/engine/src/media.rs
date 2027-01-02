@@ -100,8 +100,8 @@ impl Length {
 /// What has to be read for a seek to a place that is far from everything read before.
 ///
 /// So this is about how long a seek can take where the bytes come from afar, and lets a host show that it is waiting, or
-/// fetch them ahead of time. It is not about where a seek leads: that is the right frame in any case
-/// ([`AudioReader::seek`]).
+/// fetch them ahead of time. It is not about where a seek leads: that is the right frame in all media that are made as usual,
+/// whatever the answer is ([`AudioReader::seek`]).
 ///
 /// It can be relied on for media as they are usually made. Where one is broken or so unusual that nobody can tell without
 /// reading it, the answer is [`ReadThrough`](Self::ReadThrough): then a seek takes no longer than is expected, but maybe less.
@@ -164,6 +164,10 @@ pub trait AudioReader: Send {
 
     /// Makes the next block begin exactly at `frame`, and returns that. If the media ends before it there is no next block,
     /// and what is returned is the number of its frames: that may be the first time anyone learns it.
+    ///
+    /// Where that frame is may be concluded from what the media says, and from how such media are made. A reader sees whether that
+    /// holds as far as it can without reading everything before a target that is far away, which would make every seek slow where
+    /// the bytes come from afar. So in exceptional media it can be another frame, and nobody knows. In all others it is not.
     ///
     /// The frames are to be the same as if everything before had been decoded: whatever a decoder needs to settle
     /// happens here and is not heard.

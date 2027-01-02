@@ -561,6 +561,25 @@ mod tests {
         assert_eq!((stated(&bytes), measured(&bytes, 0.03)), (Seeking::Direct, Seeking::Direct));
     }
 
+    /// This is what a seek is allowed to get wrong: nothing but reading all of it would tell.
+    #[test]
+    fn where_nothing_is_stated_others_that_add_up_go_unnoticed_between_the_checks() {
+        let plain = packet_at_48_khz(0xa4, 480);
+        let sound = [vec![plain.clone(); 1_100], vec![packet_at_48_khz(0x54, 240); 120], vec![plain; 840]].concat();
+        let bytes = sound.concat();
+        let all = packets(&bytes);
+        // Before them nothing is wrong, and after them it is off by as many packets as there are more. It is read to the end.
+        for (target, off) in [(900, 0), (1_300, 60), (1_900, 60)] {
+            let mut input = begun(&Watched::new(&bytes));
+            input.seek(all[target].timestamp).unwrap();
+            let found = next(&mut input).unwrap();
+            assert_eq!(found.position, all[target + off].position);
+            assert_eq!(found.timestamp, all[target].timestamp);
+            let rest = std::iter::from_fn(|| next(&mut input)).count();
+            assert_eq!(rest, all.len() - target - off - 1);
+        }
+    }
+
     #[test]
     fn packets_of_the_same_size_can_be_of_another_length() {
         let (_, mut sound) = bare("bare.eac3", None, 2_000);
