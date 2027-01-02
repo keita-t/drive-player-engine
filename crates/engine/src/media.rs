@@ -134,7 +134,8 @@ pub enum Seeking {
     /// Short stretches from all over the media, one after the other, until the target is found between them. Together they
     /// are a small part of a long media, but each is a read of its own.
     Search,
-    /// Everything up to the target. What was read once does not have to be read again: after that, a seek is direct.
+    /// Everything up to the target. What was read once does not have to be read again: after that, a seek is direct. Only what was
+    /// read hours before may count as not read.
     ///
     /// Nothing in such a media tells exactly where a moment is. Where the bytes are at hand that hardly matters, as they are read in
     /// no time. Where they come from afar, what a host is advised to do depends on whether it can be estimated.
