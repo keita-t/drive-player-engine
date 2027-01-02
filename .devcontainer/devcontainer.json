@@ -2,11 +2,13 @@
     "name": "drive-player-engine",
     "build": { "dockerfile": "Dockerfile" },
 
-    // What is built, and FFmpeg, outlive the container (Dockerfile). So do the login, the settings and the memory of Claude
-    // Code.
+    // What is built, and FFmpeg, outlive the container (Dockerfile). So do the login, settings and memory of Claude
+    // Code and Codex, including Codex's user skills stored outside CODEX_HOME.
     "mounts": [
         "source=drive-player-engine-build-${devcontainerId},target=/home/vscode/build,type=volume",
-        "source=drive-player-engine-claude-${devcontainerId},target=/home/vscode/.claude,type=volume"
+        "source=drive-player-engine-claude-${devcontainerId},target=/home/vscode/.claude,type=volume",
+        "source=drive-player-engine-codex-${devcontainerId},target=/home/vscode/.codex,type=volume",
+        "source=drive-player-engine-agent-skills-${devcontainerId},target=/home/vscode/.agents/skills,type=volume"
     ],
     "postCreateCommand": "third-party/ffmpeg/build.sh && cargo fetch --locked",
 
@@ -16,7 +18,8 @@
     "containerEnv": {
         "PULSE_SERVER": "unix:/run/pulse/native",
         // Without this, Claude Code keeps a part of its state in a file beside that directory, which would be lost.
-        "CLAUDE_CONFIG_DIR": "/home/vscode/.claude"
+        "CLAUDE_CONFIG_DIR": "/home/vscode/.claude",
+        "CODEX_HOME": "/home/vscode/.codex"
     },
 
     "customizations": {

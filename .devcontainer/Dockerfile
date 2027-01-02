@@ -27,5 +27,5 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile min
 RUN mkdir ~/build
 ENV CARGO_TARGET_DIR=/home/vscode/build/target DPE_BUILD_DIR=/home/vscode/build
 
-# Another volume, for who works with Claude Code. It has a login in it, which is nobody else's business.
-RUN mkdir -m 700 ~/.claude
+# Private volumes for those who work with Claude Code or Codex. Their state includes credentials and personal instructions.
+RUN mkdir -m 700 ~/.claude ~/.codex ~/.agents && mkdir -m 700 ~/.agents/skills
