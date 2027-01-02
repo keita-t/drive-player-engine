@@ -11,7 +11,8 @@ Docker と、VS Code の拡張 [Dev Containers](https://marketplace.visualstudio
   [FFmpeg の版を上げる](#ffmpeg-の版を上げる)）。
 - **ビルドの結果は作業ツリーに置かない。** FFmpeg と cargo の出力は、コンテナの `/home/vscode/build` に付けた Docker のボリュームに入る。
   コンテナを作り直しても残る。作業ツリーに `.local_build/` と `target/` は作られず、コンテナの外でビルドした結果と混ざることもない。
-- **AI エージェントの設定は残る。** Claude Code と Codex の設定の保存先や移行手順は [AI エージェントのセットアップ](ai-agents.md) を参照する。
+- **AI エージェントの設定は残る。** Claude Code と Codex の設定の保存先、ローカル PC からの移行、バックアップと復元は
+  [AI エージェントのセットアップ](ai-agents.md) を参照する。
 - **音は外へ流す。** Linux のデスクトップでは、`dpe play` の音が PulseAudio（または PipeWire）へ流れる。ほかの環境では鳴らない。`render` は
   どこでも使える。
 
@@ -27,7 +28,7 @@ Android 向けのビルドは含まない。[結合層](https://github.com/keita
 | C コンパイラ、`make`、`curl`、`tar`、`xz` | FFmpeg のビルド |
 | `nasm`（x86-64 のみ、任意） | デコードの高速化。なくてもビルドできる |
 | `pkg-config` と ALSA の開発用ファイル（Linux のみ） | `crates/cpal`。Arch Linux では `alsa-lib`、Debian 系では `libasound2-dev` |
-| Python 3 | 文書の検査。テスト用メディアの生成 |
+| Python 3 | 文書とスクリプトの検査。テスト用メディアの生成 |
 | Android NDK（任意） | Android 向けの FFmpeg のビルド |
 
 ## 準備
@@ -66,7 +67,7 @@ cargo run --release -p drive-player-engine-cli -- info a.flac            # 形�
 
 ```bash
 scripts/check.sh                # すべて
-scripts/check.sh test docs      # 一部だけ。format、lint、test、model、docs から選ぶ
+scripts/check.sh test docs      # 一部だけ。format、lint、test、model、scripts、docs から選ぶ
 ```
 
 ### 検証の種類
@@ -83,6 +84,7 @@ scripts/check.sh test docs      # 一部だけ。format、lint、test、model、
 | `test`（ライセンス） | link した FFmpeg が LGPL 2.1 以降である | `crates/ffmpeg/tests/license.rs` |
 | `model` | テープに触る三者の、あらゆる割り込み方で約束が守られる（[loom](https://github.com/tokio-rs/loom)） | `crates/engine/src/tape.rs` の `model` |
 | `format`、`lint` | `rustfmt` と `clippy` の指摘がない | — |
+| `scripts` | エージェントの設定を移すスクリプトが、退避した中身を元どおりに戻し、消す前に控えを取り、写すべきものだけを写す。`docker` の代役を使い、コンテナも実際の設定も触らない。Python 3.11 以降が要る | `scripts/test_agent_settings.py` |
 | `docs` | Markdown のリンクと見出しが存在し、どの文書にも到達できる | `scripts/check_docs.py` |
 
 自動テストは音を鳴らさず、音声デバイスも要らない。実際のデバイスを通す確認は `dpe play` で行う。
