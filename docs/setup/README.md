@@ -11,106 +11,13 @@ Docker と、VS Code の拡張 [Dev Containers](https://marketplace.visualstudio
   [FFmpeg の版を上げる](#ffmpeg-の版を上げる)）。
 - **ビルドの結果は作業ツリーに置かない。** FFmpeg と cargo の出力は、コンテナの `/home/vscode/build` に付けた Docker のボリュームに入る。
   コンテナを作り直しても残る。作業ツリーに `.local_build/` と `target/` は作られず、コンテナの外でビルドした結果と混ざることもない。
-- **Claude Code の設定は残る。** コンテナの中で使う Claude Code のログイン、設定、メモリー、会話の履歴も、別のボリュームに入り、コンテナを作り直しても
-  残る。ホストの `~/.claude` とは共有しない。使わなければ、空のままである。
-- **Codex の設定も残る。** `CODEX_HOME` は `/home/vscode/.codex` で、設定、ファイルに保存したログイン、メモリー、会話の履歴が、専用のボリュームに入る。
-  ユーザーのスキルを置く `/home/vscode/.agents/skills` にもボリュームがある。ローカル PC から引き継ぐ場合は、[Codex の設定を移す](#codex-の設定を移す)を参照する。
+- **AI エージェントの設定は残る。** Claude Code と Codex の設定の保存先や移行手順は [AI エージェントのセットアップ](ai-agents.md) を参照する。
 - **音は外へ流す。** Linux のデスクトップでは、`dpe play` の音が PulseAudio（または PipeWire）へ流れる。ほかの環境では鳴らない。`render` は
   どこでも使える。
 
 Android 向けのビルドは含まない。[結合層](https://github.com/keita-t/drive-player-engine-android)が、Android SDK とともに行う。
 
-ボリュームはリポジトリを置いた場所ごとに分かれ、名前は次の接頭辞で始まる。
-
-| 接頭辞 | 保存するもの |
-|---|---|
-| `drive-player-engine-build-` | FFmpeg とビルドの結果 |
-| `drive-player-engine-claude-` | Claude Code の設定と状態 |
-| `drive-player-engine-codex-` | Codex の設定と状態 |
-| `drive-player-engine-agent-skills-` | ユーザー単位のスキル |
-
-ボリュームを削除すると、その中のデータも失われる。
-
-### Codex の設定を移す
-
-Codex CLI と VS Code の Codex 拡張をコンテナ内で使う場合の手順である。ローカル PC の設定は、通常 `~/.codex`（`CODEX_HOME` を指定していればそのディレクトリ）にある。
-Codex のメモリーは版によって `memories/` または `memories_v2/` に保存され、ユーザーのスキルは `~/.agents/skills/` に置く。
-詳細は [Codex の設定と状態](https://learn.chatgpt.com/docs/config-file/config-advanced#config-and-state-locations)、[メモリー](https://developers.openai.com/codex/memories) と
-[スキル](https://developers.openai.com/codex/skills) を参照する。
-
-**1. コンテナにすでにあるデータを退避する。** 新しくボリュームを付けてコンテナを作り直すと、以前のコンテナの書き込み層は失われる。
-既存の Codex セッションを終了してから、Docker CLI でコンテナを操作するローカル PC の端末（Bash）で、現在のコンテナの ID を確認し、必要なデータを
-ホームディレクトリに退避する。
-
-```bash
-docker ps -a --format 'table {{.ID}}\t{{.Names}}'
-old_container='現在のコンテナの ID'
-codex_backup=$(mktemp -d "$HOME/codex-container-backup.XXXXXX")
-docker cp "$old_container:/home/vscode/.codex" "$codex_backup/codex"
-# コンテナにユーザーのスキルがある場合
-docker cp "$old_container:/home/vscode/.agents/skills" "$codex_backup/skills"
-```
-
-退避先には認証情報や会話も含まれることがあるので、Git の管理下に置かず、自分以外が読めない場所で管理する。
-
-**2. コンテナを作り直す。** VS Code のコマンドパレットから「Dev Containers: Rebuild Container」を実行する。
-作り直した後、ローカル PC で新しいコンテナの ID とボリュームを確認する。
-
-```bash
-docker ps --format 'table {{.ID}}\t{{.Names}}'
-container='新しいコンテナの ID'
-docker inspect --format '{{range .Mounts}}{{println .Type .Name .Destination}}{{end}}' "$container"
-```
-
-`/home/vscode/.codex` と `/home/vscode/.agents/skills` の両方が `volume` になっていることを確かめる。
-
-**3. ローカル PC から設定とメモリーをコピーする。** コピー元とコピー先で Codex の使用を終えておく。既存のデータのあるボリュームへコピーするときは、この手順で上書きする
-ファイルを事前に手順 1 と同じ方法で退避する。コピー先に以前の `memories/` や `memories_v2/` があり、コピー元のメモリーに置き換える場合は、それらを別の場所に
-移してから実行する。退避した旧コンテナから引き継ぐ場合は、`codex_src` に `$codex_backup/codex` を指定できる。
-
-ローカル PC の Bash で、次を実行する。存在する設定とメモリーディレクトリを、コンテナの利用者 `vscode` の権限で展開する。
-
-```bash
-codex_src="${CODEX_HOME:-$HOME/.codex}"
-(
-    set -euo pipefail
-    cd "$codex_src"
-    shopt -s nullglob
-    files=()
-    for item in config.toml *.config.toml AGENTS.md AGENTS.override.md hooks.json rules agents memories memories_v2; do
-        if [[ -e "$item" || -L "$item" ]]; then
-            files+=("$item")
-        fi
-    done
-    if ((${#files[@]})); then
-        tar -cf - "${files[@]}" | docker exec -i -u vscode "$container" sh -c \
-            'umask 077; tar --no-same-owner --no-same-permissions -xf - -C "$CODEX_HOME"'
-    fi
-)
-
-# ユーザーのスキルがある場合
-tar -C "$HOME/.agents/skills" -cf - . | docker exec -i -u vscode "$container" sh -c \
-    'umask 077; tar --no-same-owner --no-same-permissions --no-overwrite-dir -xf - -C "$HOME/.agents/skills"'
-```
-
-手順 3 は、ローカル PC の設定と生成済みメモリーを移すものである。両方の環境にメモリーがある場合は、どちらを引き継ぐか選んでからコピーする。
-会話の履歴やデータベースを含む既存状態は手順 1 の退避先で保管できる。`auth.json` はコピーせず、コンテナ側でログインし直す。
-
-**4. コンテナの環境に合わせる。** `config.toml`、プロファイル、フック、MCP サーバー、スキルなどを見直し、ローカル PC の絶対パスやコマンドをコンテナで使えるものに
-直す。たとえば、信頼するプロジェクトのパスは `/workspaces/drive-player-engine` になる。設定から参照する独自ファイルや外部ツールも必要に応じて移す。
-プロジェクト内の `AGENTS.md`、`.codex/`、`.agents/skills/` は作業ツリーにある。
-
-メモリーを使用する場合は、`$CODEX_HOME/config.toml` の既存の `[features]` に `memories = true` があることを確認する。
-Codex 拡張のログイン画面からログインし直す。CLI を導入して使う場合は `codex login` でもよい。
-OS の認証ストアを使う設定の場合、必要に応じて認証方式を見直す。`cli_auth_credentials_store = "file"` では、ログイン情報がボリューム内の `auth.json` に残る
-（[認証](https://developers.openai.com/codex/auth)）。
-
-最後に、コンテナの端末で保存先と権限を確認し、Codex の新しい会話を始める。
-
-```bash
-printf '%s\n' "$CODEX_HOME"
-stat -c '%a %U %n' "$CODEX_HOME" "$HOME/.agents/skills"
-```
+ビルド用のボリュームはリポジトリを置いた場所ごとに分かれ、名前は `drive-player-engine-build-` で始まる。削除すると FFmpeg を含めて最初からビルドし直す。
 
 ## コンテナを使わない場合に必要なもの
 
