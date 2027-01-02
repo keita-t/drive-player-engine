@@ -76,12 +76,12 @@ impl FfmpegReader {
         let expected = likely.or_else(possible).or_else(nearest)?;
 
         // Or there is a gap. It looks shorter than it is, by as much padding as there is. The very first page can begin anywhere.
-        let (least, longest) = match usual {
-            _ if is_first => (1, i64::MAX),
-            0 => (self.noticeable(), self.longest_gap()),
-            _ => (self.noticeable() / 4 + 1, self.longest_gap()),
+        let least = match usual {
+            _ if is_first => 1,
+            0 => self.noticeable(),
+            _ => self.noticeable() / 4 + 1,
         };
-        if (least..=longest).contains(&(begin - expected)) {
+        if begin - expected >= least {
             self.after_gap = Some(begin);
             return Some(begin);
         }
@@ -192,7 +192,8 @@ impl FfmpegReader {
         }
 
         // There can be gaps between them. And times that were written down from rounded ones are off by a little.
-        let goes_on = |first: i64, later: i64| first == later || self.is_gap(later - first);
+        // But if the first page ends before all of it can have been heard, it is rather that which is wrong.
+        let goes_on = |first: i64, later: i64| first == later || first > usual && self.is_gap(later - first);
         let is_near = |first: i64, other: i64| (other - first).abs() < self.noticeable();
         let fits = |first: i64, later: i64| goes_on(first, later) || is_near(first, later);
         Ok(match others[..] {

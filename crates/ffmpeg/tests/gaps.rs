@@ -344,6 +344,12 @@ fn what_was_before_the_beginning_is_no_gap() {
             let expected = [&sound[..first], &vec![0.0; 2 * 50_000], &sound[first..]].concat();
             assert!(heard(&bytes, &format!("a gap behind the first page of {case}")) == expected, "{case}");
         }
+        // But if all of it would come before the beginning, it is rather wrong. Some programs write no time on it.
+        let none = retimed(fixture(file), |number, old| if number == 2 { 0 } else { old + 400_000_000 });
+        for (bytes, case) in both(&none, file) {
+            assert_eq!(reader(&bytes).info().length, length, "{case}, without a time on the first page");
+            assert!(heard(&bytes, &case) == sound, "{case}, without a time on the first page");
+        }
         // Also behind others.
         for (bytes, case) in both(&saying(&|number| 50_000 * number.min(4) as u64), file) {
             let [first, second] =
@@ -539,16 +545,8 @@ fn what_is_too_much_on_the_last_page_is_not_heard() {
             assert!(heard(&bytes, &case) == sound[..frames], "{case}");
         }
     }
-    // Otherwise it is the time that is wrong, and all is heard. So it is if it is far too late.
-    let hour = 3_601 * 48_000;
-    for (file, more) in [
-        ("vorbis-a.ogg", -2_500),
-        ("ogg-flac-a.oga", -1_339),
-        ("ogg-flac-a.oga", -5_000),
-        ("opus-a.opus", hour),
-        ("vorbis-a.ogg", hour),
-        ("ogg-flac-a.oga", hour),
-    ] {
+    // Otherwise it is the time that is wrong, and all is heard.
+    for (file, more) in [("vorbis-a.ogg", -2_500), ("ogg-flac-a.oga", -1_339), ("ogg-flac-a.oga", -5_000)] {
         let sound = read_all(&mut *reader(&fixture(file))).unwrap();
         for (bytes, case) in both(&ending(file, more), &format!("{more} more at the end of {file}")) {
             let mut reader = reader(&bytes);
@@ -655,15 +653,54 @@ fn a_few_pages_tell_as_much() {
     assert!(sound(&bytes) == sound(&fixture("vorbis-a.ogg")));
 }
 
+/// Nobody but who listens can tell whether a recording was interrupted for so long, or whether its times are wrong.
+#[test]
+fn however_long_a_gap_is_it_is_one() {
+    const DAY: usize = 24 * 3_600 * 44_100;
+    for (gap, more) in [
+        (after_a_packet("alac-a.m4a", 3, 4_096, 0, DAY as u32 / 24 * 20), 0),
+        (between_pages("ogg-flac-a.oga", 4, 0, DAY), 0),
+        (between_pages("vorbis-a.ogg", 5, 0, DAY), 0),
+        (between_pages("opus-a.opus", 5, 312, 30 * DAY), 0),
+        // Before the last page, by which it cannot be told how much of it is padding.
+        (between_pages("ogg-flac-a.oga", 5, 0, DAY), 0),
+        (between_pages("vorbis-a.ogg", 7, 0, DAY), 1_024),
+        (between_pages("opus-a.opus", 8, 312, 30 * DAY), 960),
+    ] {
+        let case = format!("{} with {} frames of nothing", gap.file, gap.frames);
+        let sound = read_all(&mut *reader(&fixture(gap.file))).unwrap();
+        let mut reader = reader(&gap.bytes);
+        let (frames, until) = (sound.len() / 2, gap.at + gap.frames);
+        assert_eq!(reader.info().length, Length::Exact((frames + gap.frames) as u64), "{case}");
+        for way in [Way::Seek, Way::Near, Way::Back] {
+            // Right before it, somewhere in it, and behind it.
+            go(&mut *reader, way, gap.at - 100);
+            let mut block = PcmBlock::default();
+            let mut heard = Vec::new();
+            while heard.len() < 2 * 10_000 && reader.read(&mut block).unwrap() {
+                heard.extend_from_slice(&block.samples);
+            }
+            assert!(largest_difference(&heard[..200], &sound[2 * (gap.at - 100)..]) < 1e-5, "{case}");
+            assert!(heard[200..].iter().all(|sample| *sample == 0.0), "{case}");
+            go(&mut *reader, way, gap.at + gap.frames / 2);
+            assert!(reader.read(&mut block).unwrap() && block.samples.iter().all(|sample| *sample == 0.0), "{case}");
+            go(&mut *reader, way, until);
+            let rest = read_all(&mut *reader).unwrap();
+            assert_eq!(rest.len() / 2, frames - gap.at, "{case}");
+            if more == 0 {
+                assert!(largest_difference(&rest, &sound[2 * gap.at..]) < 1e-5, "{case}");
+            }
+        }
+    }
+}
+
 /// Where timestamps are rather wrong than right, what there is follows each other.
 #[test]
 fn not_every_timestamp_is_believed() {
     let sound = |file: &str| read_all(&mut *reader(&fixture(file))).unwrap();
-    // Less than a tenth of a second, which also a rough timestamp can be off by, and more than an hour.
-    for frames in [4_400, 3_601 * 44_100] {
-        let gap = after_a_packet("alac-a.m4a", 3, 4_096, 0, frames);
-        assert!(read_all(&mut *reader(&gap.bytes)).unwrap() == sound(gap.file), "{frames} frames of nothing");
-    }
+    // Less than a tenth of a second, which also a rough timestamp can be off by.
+    let gap = after_a_packet("alac-a.m4a", 3, 4_096, 0, 4_400);
+    assert!(read_all(&mut *reader(&gap.bytes)).unwrap() == sound(gap.file), "a little less than a gap");
     // A time behind the end.
     let mut bytes = in_a_cluster(9, 1_200).bytes;
     let at = find(&bytes, &[0x44, 0x89, 0x88])[0] + 3;
@@ -696,19 +733,6 @@ fn not_every_timestamp_is_believed() {
                 assert!(heard == expected, "{case}");
             }
         }
-    }
-    // More than an hour, which is not followed, and then a gap. Together that is still no silence of an hour.
-    for file in ["opus-a.opus", "vorbis-a.ogg", "ogg-flac-a.oga"] {
-        let (mut pages, mut frames) = (0, 0);
-        change_pages(fixture(file), |_, _| pages += 1);
-        let bytes = retimed(fixture(file), |page, old| {
-            old + if page < 3 { 0 } else { 3_601 * 48_000 } + if page < pages - 1 { 0 } else { 50_000 }
-        });
-        let (mut reader, mut block) = (reader(&bytes), PcmBlock::default());
-        while frames < 100_000 && reader.read(&mut block).unwrap() {
-            frames += block.samples.len() / 2;
-        }
-        assert!(frames < 100_000, "{file}: it goes on and on");
     }
     // Two pages in a row, and that is behind the end.
     let bytes = change_pages(fixture("ogg-flac-a.oga"), |number, bytes| {

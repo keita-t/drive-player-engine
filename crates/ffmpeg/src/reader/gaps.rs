@@ -31,8 +31,7 @@ impl FfmpegReader {
         };
         // Before the last page of an Ogg file it was already seen that there is one, which may look shorter than it is.
         let least = if self.after_gap == Some(stated) { 1 } else { self.noticeable() };
-        let lengths = least..=self.longest_gap();
-        if !lengths.contains(&(stated - end)) {
+        if stated - end < least {
             return Ok(0);
         }
 
@@ -63,7 +62,7 @@ impl FfmpegReader {
             _ => stated,
         };
         let frames = first - counted;
-        Ok(if self.is_within(first) && lengths.contains(&frames) { frames } else { 0 })
+        Ok(if self.is_within(first) && frames >= least { frames } else { 0 })
     }
 
     /// Whether there can be sound at the frame `number`, by what the media says about its length.
@@ -78,12 +77,7 @@ impl FfmpegReader {
     /// Whether so many frames between the end of a block and the beginning of the next one are a gap in the media. Timestamps of
     /// blocks that do follow each other are off by some milliseconds at most.
     pub(super) fn is_gap(&self, frames: i64) -> bool {
-        (self.noticeable()..=self.longest_gap()).contains(&frames)
-    }
-
-    /// How many frames a gap has at most. Where more than an hour seems to be missing it is rather the timestamps that are wrong.
-    pub(super) fn longest_gap(&self) -> i64 {
-        3_600 * i64::from(self.info.sample_rate)
+        frames >= self.noticeable()
     }
 
     /// From how many frames on a difference is none of rounding.
