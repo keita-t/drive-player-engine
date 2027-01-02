@@ -5,7 +5,7 @@ mod common;
 use std::{fs, sync::Arc};
 
 use common::{BrokenOff, beside_pictures, change_pages, largest_difference, open, read_all, straddle};
-use drive_player_engine::{AudioReader, Length, PcmBlock};
+use drive_player_engine::{AudioReader, Length, MediaError, PcmBlock};
 
 /// Files with the sound of a fixture, and a gap.
 struct Gap {
@@ -449,14 +449,11 @@ fn all_on_one_page_begins_at_its_beginning() {
         let bytes = on_pages(1, file);
         let sound = read_all(&mut *reader(&fixture(file))).unwrap();
         assert!(heard(&bytes, file) == sound, "{file}");
-        // If it says that it ends before it begins, that cannot be.
-        let bytes = change_pages(bytes, |number, page| {
-            if number == 2 {
-                page[6..14].fill(0);
-            }
-        });
-        let all = read_all(&mut *reader(&bytes)).unwrap();
-        assert!(all.len() >= sound.len() && all[..sound.len()] == sound, "{file} without an end");
+        // If it says that it ends before it begins, that cannot be. But Opus can have no sound at all.
+        if !file.ends_with(".opus") {
+            let all = read_all(&mut *reader(&retimed(bytes, |_, _| 0))).unwrap();
+            assert!(all.len() >= sound.len() && all[..sound.len()] == sound, "{file} without an end");
+        }
         // It can also begin later, by which it cannot be told how much is too much.
         for later in [1, 1_000, 10_000, 4_000 * 48_000] {
             let bytes = retimed(on_pages(1, file), |_, old| old + later);
@@ -466,6 +463,59 @@ fn all_on_one_page_begins_at_its_beginning() {
             assert!(!file.ends_with(".oga") || heard.len() == sound.len(), "{case}: FLAC has no padding");
         }
     }
+}
+
+/// The first frames are the encoder's, and the time at the end says how many of the others are. That can be all of them.
+#[test]
+fn a_file_without_sound_has_none() {
+    let with = |bytes: Vec<u8>, delay: u16| {
+        change_pages(bytes, |number, page| {
+            if number == 0 {
+                let at = page.windows(8).position(|bytes| bytes == b"OpusHead").unwrap() + 10;
+                page[at..][..2].copy_from_slice(&delay.to_le_bytes());
+            }
+        })
+    };
+    let times = |pages| {
+        let mut times = Vec::new();
+        change_pages(on_pages(pages, "opus-a.opus"), |_, page| {
+            times.push(u64::from_le_bytes(page[6..14].try_into().unwrap()));
+        });
+        times
+    };
+    for pages in [1, 2, 3] {
+        let first = if pages == 1 { 0 } else { times(pages)[pages] };
+        for (delay, end, frames) in [(0, 0, 0), (312, 0, 0), (312, 312, 0), (312, 313, 1), (0, 1, 1), (960, 960, 0)] {
+            // The last page does not end before the one before it.
+            let (delay, end) = (delay + first, end + first);
+            let bytes = retimed(on_pages(pages, "opus-a.opus"), |page, old| if page == pages + 1 { end } else { old });
+            let (bytes, case) =
+                (with(bytes, delay as u16), format!("{pages} pages, {delay} before the sound, until {end}"));
+            let outcome = open(Arc::new(BrokenOff { readable: bytes.len() as u64, bytes }));
+            match outcome {
+                Err(MediaError::Corrupt(_)) => assert_eq!(frames, 0, "{case}"),
+                Ok(mut reader) => assert_eq!(read_all(&mut *reader).unwrap().len(), 2 * frames, "{case}"),
+                Err(error) => panic!("{case}: {error}"),
+            }
+        }
+    }
+}
+
+/// A file of Vorbis does not say by this that it has no sound, however short it is.
+#[test]
+fn a_short_file_without_an_end_is_heard() {
+    let mut pages = Vec::new();
+    change_pages(on_pages(1, "vorbis-a.ogg"), |_, page| pages.push(page.to_vec()));
+    let last = pages.pop().unwrap();
+    // Only the second packet gives any.
+    let (segments, content) = last[27..].split_at(usize::from(last[26]));
+    let count =
+        segments.iter().scan(0, |packets, size| (*packets < 2).then(|| *packets += usize::from(*size < 255))).count();
+    let size: usize = segments[..count].iter().map(|size| usize::from(*size)).sum();
+    let short = [&last[..26], &[count as u8], &segments[..count], &content[..size]].concat();
+    let bytes = retimed([pages.concat(), short].concat(), |_, _| 0);
+    let heard = read_all(&mut *reader(&bytes)).unwrap();
+    assert!(!heard.is_empty() && read_all(&mut *reader(&fixture("vorbis-a.ogg"))).unwrap().starts_with(&heard));
 }
 
 /// What an encoder puts behind the sound fills up the last packet. The last page tells by saying that it ends before.

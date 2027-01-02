@@ -17,6 +17,7 @@ use self::gaps::SILENT_BLOCK;
 use crate::{
     chain::Chain,
     decoder::Decoder,
+    error::silent,
     input::Input,
     numbering::{Beginning, Numbering, Run},
     samples,
@@ -39,7 +40,7 @@ impl MediaOpener for FfmpegOpener {
         if input.is_chained() {
             return Ok(Box::new(Chain::open(bytes, size)?));
         }
-        Ok(Box::new(FfmpegReader::new(input)?))
+        Ok(Box::new(FfmpegReader::new(input)?.ok_or_else(silent)?))
     }
 }
 
@@ -86,14 +87,13 @@ pub(crate) struct FfmpegReader {
 }
 
 impl FfmpegReader {
-    pub fn new(mut input: Input) -> Result<Self, MediaError> {
+    /// Reads the audio of `input`; `None` if there is no sound in it.
+    pub fn new(mut input: Input) -> Result<Option<Self>, MediaError> {
         let mut decoder = Decoder::new(&input)?;
 
         // What a container says about its audio is not always what comes out of the decoder: HE-AAC often states half the
         // rate. So the first frame decides, which also shows that there is something to play.
-        let Some(first) = decoder.next(&mut input)? else {
-            return Err(MediaError::Corrupt("there is no sound in it".into()));
-        };
+        let Some(first) = decoder.next(&mut input)? else { return Ok(None) };
         let sample_rate = first.sample_rate as u32;
         let speakers = speakers(&first.ch_layout);
         if sample_rate == 0 || speakers.is_empty() {
@@ -171,7 +171,12 @@ impl FfmpegReader {
             reader.measure_blocks(-delay)?;
         }
         reader.pass_over(-reader.beginning)?;
-        Ok(reader)
+        // All that there is can be what an encoder put before and behind the sound.
+        let is_over = reader.ahead.is_empty() && reader.following.is_empty();
+        if reader.input.is_ogg() && is_over && !(reader.look_further()? && !reader.following.is_empty()) {
+            return Ok(None);
+        }
+        Ok(Some(reader))
     }
 
     /// Learns from the first blocks, of which the very first begins at the frame `first`, what the timestamps of others mean.

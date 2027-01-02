@@ -58,13 +58,13 @@ impl FfmpegReader {
         let last = self.frames_in(self.following.len() - 1..self.following.len());
         let is_first = index == 0 && self.counted == Some(self.beginning);
         // How much padding there usually is, and how much there can be. An encoder fills up the last packet with it. Only Opus allows for
-        // more than that. FLAC has no need for it, and if it ends earlier all the same, that is seen from the length as elsewhere.
+        // more than that, and for a file without any sound. FLAC has no need for it, and if it ends earlier all the same, that is seen
+        // from the length as elsewhere.
         let (usual, most) = match &*self.info.codec {
             "flac" => (0, 0),
             "opus" => (last, frames),
-            _ => (last, last),
+            _ => (last, last.min(frames - i64::from(is_first))),
         };
-        let most = most.min(frames - i64::from(is_first));
 
         // That is if nothing of it is padding.
         let begin = end - frames;

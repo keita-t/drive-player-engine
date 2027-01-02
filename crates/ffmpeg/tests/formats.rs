@@ -362,11 +362,23 @@ fn a_recording_without_sound_is_passed_over() {
         change_pages(file.to_vec(), |number, page| end += if number < 2 { page.len() } else { 0 });
         file[..end].to_vec()
     };
-    let (first, last) = (file("vorbis-a.ogg"), file("vorbis-b.ogg"));
+    // Or all of it is what comes before the sound.
+    let mut end = 0;
+    change_pages(file("opus-b.opus"), |_, page| end = u64::from_le_bytes(page[6..14].try_into().unwrap()));
+    let all_before = change_pages(file("opus-b.opus"), |number, page| {
+        if number == 0 {
+            let delay = page.windows(8).position(|bytes| bytes == b"OpusHead").unwrap() + 10;
+            page[delay..][..2].copy_from_slice(&(end as u16).to_le_bytes());
+        }
+    });
+    assert!(matches!(from_bytes(&all_before), Err(MediaError::Corrupt(_))));
+    let (first, last, opus) = (file("vorbis-a.ogg"), file("vorbis-b.ogg"), file("opus-a.opus"));
     let sound = |bytes: &[u8]| read_all(&mut *from_bytes(bytes).unwrap()).unwrap();
     for (files, alone) in [
         (vec![first.clone(), header(&last)], sound(&first)),
         (vec![first.clone(), header(&first), last.clone()], [sound(&first), sound(&last)].concat()),
+        (vec![opus.clone(), all_before.clone(), opus.clone()], sound(&opus).repeat(2)),
+        (vec![all_before.clone(), opus.clone(), all_before], sound(&opus)),
     ] {
         let mut reader = from_bytes(&chain(&files)).unwrap();
         assert!(read_all(&mut *reader).unwrap() == alone);
