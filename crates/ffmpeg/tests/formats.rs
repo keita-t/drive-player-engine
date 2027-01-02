@@ -245,6 +245,55 @@ fn what_a_seek_has_to_read_is_told_for_each_file() {
     }
 }
 
+/// To FFmpeg, the list of what is where in a Matroska file is given out with a change. Nothing else may be taken for that.
+#[test]
+fn sound_that_looks_like_a_list_stays_as_it_is() {
+    // A list with one entry, which says that the index is at 0. It is as long as eleven samples.
+    let list = [
+        0x11,
+        0x4d,
+        0x9b,
+        0x74,
+        0x80 | 14,
+        0x4d,
+        0xbb,
+        0x80 | 11,
+        0x53,
+        0xab,
+        0x84,
+        0x1c,
+        0x53,
+        0xbb,
+        0x6b,
+        0x53,
+        0xac,
+        0x81,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let heard = list.chunks(2).map(|sample| f32::from(i16::from_le_bytes([sample[0], sample[1]])) / 32_768.0);
+    let heard: Vec<_> = heard.collect();
+    for file in ["wav-a.wav", "mka-s16.mka"] {
+        let fixture = fixtures().into_iter().find(|fixture| fixture.file == file).unwrap();
+        let bytes = fs::read(common::directory().join(file)).unwrap();
+        let sound = read_all(&mut *fixture.open()).unwrap();
+        // Where the samples of some frames are, which is in the part that is read to open the file.
+        let coded = |samples: &[f32]| -> Vec<u8> {
+            samples.iter().flat_map(|sample| ((sample * 32_768.0) as i16).to_le_bytes()).collect()
+        };
+        let searched = coded(&sound[2_000..][..heard.len()]);
+        let at = bytes.windows(searched.len()).position(|bytes| bytes == searched).unwrap();
+        let (mut changed, mut expected) = (bytes, sound);
+        changed[at..][..list.len()].copy_from_slice(&list);
+        expected[2_000..][..heard.len()].copy_from_slice(&heard);
+        let size = changed.len() as u64;
+        let source = Arc::new(BrokenOff { bytes: changed, readable: size });
+        assert!(read_all(&mut *open(source).unwrap()).unwrap() == expected, "{file}");
+    }
+}
+
 /// A length that could as well be another one is not stated.
 #[test]
 fn what_does_not_tell_the_length_is_not_taken_for_it() {

@@ -294,12 +294,14 @@ mod tests {
     }
 
     #[test]
-    fn an_index_is_found_wherever_it_is() {
-        for listed in [Listed::List, Listed::Nothing] {
-            assert_eq!(said_of(Matroska { listed, ..Matroska::default() }), Seeking::Direct);
-        }
+    fn an_index_is_found_where_it_usually_is() {
+        // Listed nowhere, it comes before the sound.
+        assert_eq!(said_of(Matroska { listed: Listed::Nothing, ..Matroska::default() }), Seeking::Direct);
         // However much else there is at the beginning.
         assert_eq!(said_of(Matroska { before: 200_000, ..Matroska::default() }), Seeking::Direct);
+        // A second list is there for clusters alone. An index in that is not expected, and only found by a seek.
+        let bytes = Matroska { listed: Listed::List, ..Matroska::default() }.bytes();
+        assert_eq!((stated(&bytes), measured(&bytes, 0.13)), (Seeking::ReadThrough, Seeking::Direct));
     }
 
     #[test]

@@ -11,16 +11,17 @@ use std::{
 use drive_player_engine::{ByteSource, MediaError};
 use ffmpeg_sys::*;
 
-use crate::error::{check, message};
+use crate::{
+    error::{check, message},
+    matroska,
+};
 
 /// How much is read at once. Every read may be a call into the host's language or a request to a server, and a
 /// compressed second of music is some tens of kilobytes.
 const READ_SIZE: c_int = 64 * 1024;
 
-/// How the list at the beginning of a Matroska file says that what it tells the place of is the index, and how it says that of
-/// tags.
-const IS_INDEX: [u8; 7] = [0x53, 0xab, 0x84, 0x1c, 0x53, 0xbb, 0x6b];
-const IS_TAGS: [u8; 7] = [0x53, 0xab, 0x84, 0x12, 0x54, 0xc3, 0x67];
+/// By then the list at the beginning of a Matroska file has ended. Most have about a hundred bytes.
+const LIST_END: usize = 4 * 1024;
 
 /// The bytes as FFmpeg reads them: a cursor over a [`ByteSource`].
 ///
@@ -91,7 +92,8 @@ fn read_some(bytes: &dyn ByteSource, position: u64, buffer: &mut [u8]) -> io::Re
 ///
 /// To find a place in a Matroska file FFmpeg needs the index, and it reads that only when it is first asked for a place. Until
 /// then nobody can tell whether there is one that helps. Everything else that the file lists it reads at once. So the index is
-/// given out as tags, of which there can be any number: what it really is FFmpeg then sees for itself.
+/// called tags there, of which there can be any number: what it really is FFmpeg then sees for itself. All other bytes are given
+/// out as they are.
 fn read_opening(bytes: &dyn ByteSource, position: u64, buffer: &mut [u8], head: &mut Vec<u8>) -> io::Result<usize> {
     let known = usize::try_from(position).ok().and_then(|position| head.get(position..)).unwrap_or_default();
     if !known.is_empty() {
@@ -99,16 +101,14 @@ fn read_opening(bytes: &dyn ByteSource, position: u64, buffer: &mut [u8], head: 
         buffer[..count].copy_from_slice(&known[..count]);
         return Ok(count);
     }
-    let mut read = 0;
-    // What is cut off in the middle would not be recognized.
-    while read == 0
-        || read < buffer.len() && (1..IS_INDEX.len()).any(|some| buffer[..read].ends_with(&IS_INDEX[..some]))
-    {
-        read += read_some(bytes, position + read as u64, &mut buffer[read..])?;
-    }
-    let buffer = &mut buffer[..read];
-    while let Some(at) = buffer.windows(IS_INDEX.len()).position(|bytes| bytes == IS_INDEX) {
-        buffer[at..][..IS_TAGS.len()].copy_from_slice(&IS_TAGS);
+    let mut read = read_some(bytes, position, buffer)?;
+    if position == 0 {
+        let may_be_matroska =
+            |begin: &[u8]| begin.iter().zip(&matroska::HEADER).all(|(byte, expected)| byte == expected);
+        while read < LIST_END.min(buffer.len()) && may_be_matroska(&buffer[..read]) {
+            read += read_some(bytes, read as u64, &mut buffer[read..])?;
+        }
+        matroska::call_index_tags(&mut buffer[..read]);
     }
     if head.len() as u64 == position {
         head.extend_from_slice(&buffer[..read.min(READ_SIZE as usize - head.len())]);
@@ -435,12 +435,12 @@ mod tests {
     }
 
     #[test]
-    fn the_index_is_given_out_as_tags_however_slowly_it_is_read() {
-        // What only begins like it stays as it is, and so does the index itself, which has the same ID.
-        let around = [&[1, 2, 0x53][..], &[3, 0x53, 0xab, 0x84, 0x12], &IS_INDEX[3..], &[4; 9]].concat();
-        let bytes = [&around[..], &IS_INDEX, &around, &IS_INDEX].concat();
-        let expected = [&around[..], &IS_TAGS, &around, &IS_TAGS].concat();
-        for most in 1..=bytes.len() {
+    fn the_index_is_called_tags_however_slowly_it_is_read() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/mka-ac3.mka")).unwrap();
+        let mut expected = bytes.clone();
+        matroska::call_index_tags(&mut expected);
+        assert_ne!(expected, bytes);
+        for most in [1, 3, 64, 121, 5_000, bytes.len()] {
             let source = Slow(bytes.clone(), most);
             let (mut head, mut read) = (Vec::new(), Vec::new());
             while read.len() < bytes.len() {
@@ -448,7 +448,7 @@ mod tests {
                 let count = read_opening(&source, read.len() as u64, &mut buffer, &mut head).unwrap();
                 read.extend_from_slice(&buffer[..count]);
             }
-            assert_eq!((&read, &head), (&expected, &expected), "{most} at once");
+            assert!(read == expected && head == expected, "{most} at once");
         }
     }
 
