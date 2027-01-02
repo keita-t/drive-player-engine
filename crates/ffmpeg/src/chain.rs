@@ -15,6 +15,7 @@ use std::{
 use drive_player_engine::{AudioReader, ByteSource, Length, MediaError, MediaInfo, PcmBlock, Seeking};
 
 use crate::{
+    error::silent,
     input::Input,
     ogg::{Page, Pages},
     reader::FfmpegReader,
@@ -114,7 +115,6 @@ pub(crate) struct Chain {
 impl Chain {
     pub fn open(bytes: Arc<dyn ByteSource>, size: u64) -> Result<Self, MediaError> {
         let bytes: Arc<dyn ByteSource> = Arc::new(Recent { bytes, stretches: Mutex::default() });
-        let silent = || MediaError::Corrupt("there is no sound in it".into());
         let last = Pages::new(&*bytes, size).last()?.ok_or_else(silent)?;
         let (link, reader) = find(&bytes, size, last, 0)?.ok_or_else(silent)?;
         // Nobody has looked at the others yet, nor knows how many there are.
@@ -127,7 +127,7 @@ impl Chain {
     /// Begins with another recording, which is one of those that are known or the next one after them. Says whether there is one.
     fn begin(&mut self, turn: usize) -> Result<bool, MediaError> {
         let reader = match self.links.get(turn) {
-            Some(link) => open(&self.bytes, link.range.clone())?,
+            Some(link) => open(&self.bytes, link.range.clone())?.ok_or_else(silent)?,
             None => {
                 let Some((link, reader)) = find(&self.bytes, self.size, self.last, self.known)? else {
                     self.known = self.size;
@@ -174,8 +174,8 @@ impl Chain {
     }
 }
 
-/// Opens the recording in this part of the file.
-fn open(bytes: &Arc<dyn ByteSource>, range: Range<u64>) -> Result<FfmpegReader, MediaError> {
+/// Opens the recording in this part of the file, if there is any sound in it.
+fn open(bytes: &Arc<dyn ByteSource>, range: Range<u64>) -> Result<Option<FfmpegReader>, MediaError> {
     let size = range.end - range.start;
     FfmpegReader::new(Input::open(Arc::new(Part { bytes: bytes.clone(), range }), size)?)
 }
@@ -192,8 +192,7 @@ fn find(
         let (range, has_sound) = pages.end_of_recording(start, last)?;
         start = range.end;
         // Where a recorder was stopped there may only be the beginning of the next one.
-        if has_sound {
-            let reader = open(bytes, range.clone())?;
+        if has_sound && let Some(reader) = open(bytes, range.clone())? {
             let frames = match reader.info().length {
                 Length::Exact(frames) => frames,
                 // All of them are looked at before it is concluded that it has fewer.

@@ -90,7 +90,8 @@ mod tests {
         unsafe {
             let mut packet = av_packet_alloc();
             let next = input.read(packet).unwrap().then(|| Packet {
-                timestamp: (*packet).pts,
+                // In an Ogg file the last ones have none, but all have a page.
+                timestamp: input.page().and_then(|page| input.end_of_page(page)).unwrap_or((*packet).pts),
                 position: (*packet).pos,
                 bytes: slice::from_raw_parts((*packet).data, (*packet).size as usize).to_vec(),
             });
@@ -1230,8 +1231,10 @@ mod tests {
         assert_eq!(seeking_after(&mixed, 500 * 1_536), (Seeking::Direct, READ_THROUGH));
         assert_eq!(seeking_after(&sound.concat(), 500 * 1_536), (Seeking::Direct, Seeking::Direct));
         // FFmpeg finds an index only when it looks for one.
-        let hidden = Matroska { listed: Listed::List, ..Matroska::default() }.bytes();
-        assert_eq!(seeking_after(&hidden, 48_000 * 200), (READ_THROUGH, Seeking::Direct));
+        let mut input = begun(&Watched::new(&Matroska { listed: Listed::List, ..Matroska::default() }.bytes()));
+        assert_eq!(seeking(&input), READ_THROUGH);
+        input.seek(200_000).unwrap();
+        assert_eq!(seeking(&input), Seeking::Direct);
     }
 
     /// Whether an Ogg file holds several recordings is seen from what FFmpeg reads in any case, however little comes at once.

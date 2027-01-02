@@ -28,7 +28,7 @@ functions=(
     avcodec_version avcodec_license avcodec_configuration avcodec_get_name
     avcodec_find_decoder avcodec_alloc_context3 avcodec_free_context avcodec_parameters_to_context avcodec_open2
     avcodec_send_packet avcodec_receive_frame avcodec_flush_buffers
-    av_packet_alloc av_packet_free av_packet_unref av_codec_iterate av_codec_is_decoder
+    av_packet_alloc av_packet_free av_packet_unref av_packet_move_ref av_codec_iterate av_codec_is_decoder
     # libavutil
     avutil_version av_frame_alloc av_frame_free av_frame_unref av_malloc av_free av_strerror
     av_rescale_q av_channel_layout_channel_from_index av_channel_layout_default av_log_set_level

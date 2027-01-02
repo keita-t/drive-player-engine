@@ -20,10 +20,15 @@ pub(crate) struct Page {
     /// Where it is in the file.
     pub at: u64,
     pub end: u64,
-    /// Whether it is the first one of its stream.
+    /// Whether it begins with the rest of a packet from the page before.
+    pub is_continued: bool,
+    /// Whether it is the first one of its stream, and the last one.
     pub begins_stream: bool,
+    pub ends_stream: bool,
     /// The time at which it ends, as its codec counts. It is 0 for those that have no sound yet.
     pub time: i64,
+    /// How many packets end on it.
+    pub packets: usize,
     /// The number of its stream. Those that follow each other in a file have different ones.
     pub stream: u32,
 }
@@ -37,8 +42,12 @@ impl Page {
         Some(Self {
             at,
             end: at + size as u64,
+            is_continued: header[5] & 1 != 0,
             begins_stream: header[5] & 2 != 0,
+            ends_stream: header[5] & 4 != 0,
             time: i64::from_le_bytes(header[6..14].try_into().ok()?),
+            // Each segment but the last one of a packet is of the largest size.
+            packets: segments.iter().filter(|size| **size < 255).count(),
             stream: u32::from_le_bytes(header[14..18].try_into().ok()?),
         })
     }
@@ -309,6 +318,16 @@ mod tests {
         header[26] = segments as u8;
         header.extend((0..segments).map(|index| (content - 255 * index).min(255) as u8));
         header
+    }
+
+    #[test]
+    fn a_header_says_how_many_packets_end_there() {
+        let mut header = page(7, false, 5_000, &[])[..HEADER].to_vec();
+        header[26] = 5;
+        assert_eq!(Page::parse(&header, 0), None, "there is more of it");
+        // Two packets, and the beginning of another one.
+        header.extend([255, 10, 0, 255, 255, 1, 2, 3]);
+        assert_eq!(Page::parse(&header, 0).map(|page| (page.time, page.packets)), Some((5_000, 2)));
     }
 
     #[test]

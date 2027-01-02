@@ -7,7 +7,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use common::{Accuracy, BrokenOff, change_pages, cleanness, fixtures, largest_difference, open, read_all};
+use common::{
+    Accuracy, BrokenOff, beside_pictures, change_pages, cleanness, fixtures, largest_difference, open, read_all,
+    straddle, with_stream,
+};
 use drive_player_engine::{AudioReader, ByteSource, Length, MediaError, PcmBlock, Seeking, Speaker};
 
 /// A little more than half a step of 16 and of 8 bits.
@@ -220,11 +223,6 @@ fn a_seek_goes_to_the_right_frame_after_a_shorter_block() {
     assert!(!reader.read(&mut PcmBlock::default()).unwrap());
 }
 
-/// An Ogg file as another one, whose stream has this number.
-fn with_stream(bytes: &[u8], number: u32) -> Vec<u8> {
-    change_pages(bytes.to_vec(), |_, page| page[14..18].copy_from_slice(&number.to_le_bytes()))
-}
-
 fn file(file: &str) -> Vec<u8> {
     fs::read(common::directory().join(file)).unwrap()
 }
@@ -233,9 +231,16 @@ fn from_bytes(bytes: &[u8]) -> Result<Box<dyn AudioReader>, MediaError> {
     open(Arc::new(BrokenOff { bytes: bytes.to_vec(), readable: bytes.len() as u64 }))
 }
 
-/// These files behind each other, as one whose parts have different numbers.
+/// These files behind each other, as one whose parts have different numbers. Nor do their timestamps begin at the same one.
 fn chain(files: &[Vec<u8>]) -> Vec<u8> {
-    files.iter().enumerate().flat_map(|(part, bytes)| with_stream(bytes, 100 + part as u32)).collect()
+    let later = |bytes: Vec<u8>, later: u64| {
+        change_pages(bytes, |_, page| {
+            let time = u64::from_le_bytes(page[6..14].try_into().unwrap());
+            page[6..14].copy_from_slice(&if time == 0 { 0 } else { time + later }.to_le_bytes());
+        })
+    };
+    let parts = files.iter().enumerate();
+    parts.flat_map(|(part, bytes)| later(with_stream(bytes, 100 + part as u32), part as u64 * 1_000_000)).collect()
 }
 
 /// Complete Ogg files behind each other are one file as well. Each has timestamps of its own, and may be encoded in another way.
@@ -281,6 +286,23 @@ fn a_chain_of_recordings_is_one_media() {
                 assert!(largest_difference(&rest, expected) < 1e-5, "{case}, from {target}");
             }
         }
+    }
+}
+
+/// Parts with the same number cannot be told from each other. If they are of one kind what is heard is the same as if they were.
+#[test]
+fn what_is_taken_for_one_recording_is_heard_all_the_same() {
+    for name in ["opus-long.opus", "ogg-flac-long.oga"] {
+        let sound = read_all(&mut *from_bytes(&file(name)).unwrap()).unwrap();
+        let bytes = [1, 2, 1].map(|number| with_stream(&file(name), number)).concat();
+        let (size, source) = (bytes.len(), Arc::new(Counted(bytes, Mutex::default())));
+        let heard = read_all(&mut *open(source.clone()).unwrap()).unwrap();
+        assert_eq!(heard.len(), 3 * sound.len(), "{name}");
+        for part in heard.chunks(sound.len()) {
+            assert!(largest_difference(part, &sound) < 0.02, "{name}");
+        }
+        let read = *source.1.lock().unwrap();
+        assert!(read <= size + 65_536, "{read} of the {size} bytes of {name}");
     }
 }
 
@@ -340,11 +362,23 @@ fn a_recording_without_sound_is_passed_over() {
         change_pages(file.to_vec(), |number, page| end += if number < 2 { page.len() } else { 0 });
         file[..end].to_vec()
     };
-    let (first, last) = (file("vorbis-a.ogg"), file("vorbis-b.ogg"));
+    // Or all of it is what comes before the sound.
+    let mut end = 0;
+    change_pages(file("opus-b.opus"), |_, page| end = u64::from_le_bytes(page[6..14].try_into().unwrap()));
+    let all_before = change_pages(file("opus-b.opus"), |number, page| {
+        if number == 0 {
+            let delay = page.windows(8).position(|bytes| bytes == b"OpusHead").unwrap() + 10;
+            page[delay..][..2].copy_from_slice(&(end as u16).to_le_bytes());
+        }
+    });
+    assert!(matches!(from_bytes(&all_before), Err(MediaError::Corrupt(_))));
+    let (first, last, opus) = (file("vorbis-a.ogg"), file("vorbis-b.ogg"), file("opus-a.opus"));
     let sound = |bytes: &[u8]| read_all(&mut *from_bytes(bytes).unwrap()).unwrap();
     for (files, alone) in [
         (vec![first.clone(), header(&last)], sound(&first)),
         (vec![first.clone(), header(&first), last.clone()], [sound(&first), sound(&last)].concat()),
+        (vec![opus.clone(), all_before.clone(), opus.clone()], sound(&opus).repeat(2)),
+        (vec![all_before.clone(), opus.clone(), all_before], sound(&opus)),
     ] {
         let mut reader = from_bytes(&chain(&files)).unwrap();
         assert!(read_all(&mut *reader).unwrap() == alone);
@@ -366,6 +400,25 @@ fn a_recording_that_does_not_fit_is_a_failure() {
     let readable = file("vorbis-a.ogg").len() as u64 + 10_000;
     let outcome = open(Arc::new(BrokenOff { bytes, readable })).and_then(|mut reader| read_all(&mut *reader));
     assert!(matches!(outcome, Err(MediaError::Io(_))));
+}
+
+/// Packets can go on from one page to the next.
+#[test]
+fn it_makes_no_difference_where_the_pages_of_ogg_end() {
+    for fixture in fixtures().into_iter().filter(|fixture| file(&fixture.file).starts_with(b"OggS")) {
+        let bytes = straddle(&file(&fixture.file));
+        let all = read_all(&mut *fixture.open()).unwrap();
+        let mut reader = from_bytes(&bytes).unwrap();
+        assert_eq!(reader.info().length, Length::Exact(fixture.length()), "{}", fixture.file);
+        assert!(read_all(&mut *reader).unwrap() == all, "{}", fixture.file);
+        let end = fixture.length();
+        for target in (0..20).map(|part| end * part / 20 + part).chain([end - 1]) {
+            assert_eq!(reader.seek(target).unwrap(), target, "{}", fixture.file);
+            let rest = read_all(&mut *reader).unwrap();
+            assert_eq!(rest.len(), all.len() - 2 * target as usize, "{} from {target}", fixture.file);
+            assert!(largest_difference(&rest, &all[2 * target as usize..]) < 1e-5, "{} from {target}", fixture.file);
+        }
+    }
 }
 
 /// A file of Opus with this behind the tags, where anything can be, even another file.
@@ -402,6 +455,31 @@ fn a_file_inside_of_a_tag_is_not_taken_for_a_recording() {
             let tagged = with_tag(&last, &[&vec![0; before][..], &inside].concat());
             let heard = from_bytes(&chain(&[first.clone(), tagged])).and_then(|mut reader| read_all(&mut *reader));
             assert!(heard.unwrap() == alone, "{number}, {before} bytes into the tag");
+        }
+    }
+}
+
+/// What the pages say is no reason to read anything again.
+#[test]
+fn all_of_an_ogg_file_is_read_once() {
+    for name in ["ogg-flac-long.oga", "opus-long.opus", "vorbis-long.ogg"] {
+        let all = read_all(&mut *from_bytes(&file(name)).unwrap()).unwrap();
+        let (bytes, across) = (file(name), straddle(&file(name)));
+        for bytes in [beside_pictures(&across), bytes, across] {
+            let (size, source) = (bytes.len(), Arc::new(Counted(bytes, Mutex::default())));
+            let mut reader = open(source.clone()).unwrap();
+            assert_eq!(reader.info().length, Length::Exact(all.len() as u64 / 2), "{name}");
+            assert!(read_all(&mut *reader).unwrap() == all, "{name}");
+            // But for the end, which is also read to open it.
+            let read = std::mem::take(&mut *source.1.lock().unwrap());
+            assert!(read <= size + 65_536, "{read} of the {size} bytes of {name}");
+            for part in 0..5 {
+                let target = all.len() / 2 * part / 5 + part;
+                assert_eq!(reader.seek(target as u64).unwrap(), target as u64, "{name}");
+                let rest = read_all(&mut *reader).unwrap();
+                assert_eq!(rest.len(), all.len() - 2 * target, "{name} from {target}");
+                assert!(largest_difference(&rest, &all[2 * target..]) < 1e-5, "{name} from {target}");
+            }
         }
     }
 }
