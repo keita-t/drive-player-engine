@@ -248,18 +248,19 @@ impl Input {
         unsafe { (*self.cursor).size }
     }
 
-    /// The bytes from `position` on, as many as FFmpeg would read at once. It does not notice.
-    pub fn bytes_at(&self, position: u64) -> io::Result<Vec<u8>> {
+    /// The bytes from `position` on, until they are `enough`, and at most as many as FFmpeg would read at once. It does not notice.
+    pub fn bytes_at(&self, position: u64, enough: impl Fn(&[u8]) -> bool) -> io::Result<Vec<u8>> {
         // SAFETY: as in `take_head`.
         let cursor = unsafe { &*self.cursor };
         let left = cursor.size.saturating_sub(position).min(READ_SIZE as u64);
         let (mut bytes, mut filled) = (vec![0; left as usize], 0);
-        while filled < bytes.len() {
+        while filled < bytes.len() && !enough(&bytes[..filled]) {
             match cursor.bytes.read_at(position + filled as u64, &mut bytes[filled..])? {
                 0 => return Err(ended_early()),
                 read => filled += read,
             }
         }
+        bytes.truncate(filled);
         Ok(bytes)
     }
 

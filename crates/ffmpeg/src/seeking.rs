@@ -4,7 +4,7 @@ use drive_player_engine::{MediaError, Seeking};
 
 use crate::{
     input::Input,
-    matroska::{Head, index_has},
+    matroska::{has_index, is_whole},
 };
 
 /// What a seek in `input`, which was just opened, has to read: that follows from what FFmpeg's demuxers do.
@@ -15,10 +15,10 @@ pub(crate) fn seeking(input: &mut Input) -> Result<Seeking, MediaError> {
     let head = input.take_head();
     Ok(match input.container().as_str() {
         _ if input.is_matroska() => {
-            if has_index(input, &Head::new(&head))? {
-                Seeking::Direct
-            } else {
-                Seeking::ReadThrough
+            let read = |place| input.bytes_at(place, is_whole);
+            match has_index(&head, input.size(), input.audio_index(), read)? {
+                true => Seeking::Direct,
+                false => Seeking::ReadThrough,
             }
         }
         // A seek table of FLAC makes no difference: FFmpeg uses it only for seeks that do not have to be exact.
@@ -27,18 +27,6 @@ pub(crate) fn seeking(input: &mut Input) -> Result<Seeking, MediaError> {
         _ if input.has_generic_index() => Seeking::ReadThrough,
         _ => Seeking::Direct,
     })
-}
-
-/// Whether FFmpeg will find an index of the audio in a Matroska file.
-fn has_index(input: &Input, head: &Head) -> Result<bool, MediaError> {
-    let Some(place) = head.index.filter(|place| *place < input.size()) else { return Ok(false) };
-    if input.streams().count() == 1 {
-        // It cannot be of anything else. So nothing more is read of most files that are only sound.
-        return Ok(true);
-    }
-    // Next to a video, the index usually has only places of that.
-    let Some(track) = head.audio_tracks.get(input.audio_index()) else { return Ok(false) };
-    Ok(index_has(&input.bytes_at(place)?, *track))
 }
 
 #[cfg(test)]
@@ -54,6 +42,11 @@ mod tests {
     use ffmpeg_sys::*;
 
     use super::*;
+
+    /// The IDs of an index, of a list of what is where, and of a part of the sound.
+    const CUES: [u8; 4] = [0x1c, 0x53, 0xbb, 0x6b];
+    const SEEK_HEAD: [u8; 4] = [0x11, 0x4d, 0x9b, 0x74];
+    const CLUSTER: [u8; 4] = [0x1f, 0x43, 0xb6, 0x75];
 
     /// Bytes that keep track of which of them are read.
     struct Watched {
@@ -155,36 +148,126 @@ mod tests {
         }
     }
 
-    /// The names of all files, those of Matroska with how many clusters they have.
-    fn files() -> Vec<(String, usize)> {
+    /// The names of all files.
+    fn files() -> Vec<String> {
         let manifest = String::from_utf8(fixture("manifest.txt")).unwrap();
-        let files = manifest.lines().filter(|line| !line.starts_with('#')).map(|line| line.split(' ').next().unwrap());
-        let clusters = |file| fixture(file).windows(4).filter(|id| *id == [0x1f, 0x43, 0xb6, 0x75]).count();
-        files.map(|file| (file.to_owned(), clusters(file))).collect()
+        let files = manifest.lines().filter(|line| !line.starts_with('#'));
+        files.map(|file| file.split(' ').next().unwrap().to_owned()).collect()
+    }
+
+    /// Where the points begin of the index a Matroska file has at its end.
+    fn points(bytes: &[u8]) -> Vec<usize> {
+        let index = bytes.windows(4).rposition(|id| id == CUES).unwrap();
+        let points =
+            (index..bytes.len() - 2).filter(|at| (bytes[*at], bytes[at + 2]) == (0xbb, 0xb3)).collect::<Vec<_>>();
+        assert!(points.len() > 2);
+        points
+    }
+
+    /// Has the list at the beginning say that the element with the ID `of` is another one, or at another place.
+    fn relist(bytes: &mut [u8], of: [u8; 4], id: [u8; 4], place: Option<u16>) {
+        let entry = bytes.windows(4).position(|bytes| bytes == of).unwrap();
+        bytes[entry..][..4].copy_from_slice(&id);
+        if let Some(place) = place {
+            // Behind the ID of the place and its length.
+            assert_eq!(bytes[entry + 4..][..3], [0x53, 0xac, 0x82]);
+            bytes[entry + 7..][..2].copy_from_slice(&place.to_be_bytes());
+        }
     }
 
     #[test]
     fn what_is_said_of_a_file_is_what_a_seek_does() {
-        for (file, clusters) in files() {
-            let (bytes, stated) = (fixture(&file), stated(&fixture(&file)));
-            // An index leads to the beginning of a cluster, and with only one of them there is nowhere to go.
-            let expected = if clusters == 1 { Seeking::Direct } else { measured(&bytes) };
-            assert_eq!(stated, expected, "{file}");
+        for file in files() {
+            let bytes = fixture(&file);
+            assert_eq!(stated(&bytes), measured(&bytes), "{file}");
         }
     }
 
     #[test]
     fn matroska_without_an_index_is_read_through() {
-        for (file, _) in files().into_iter().filter(|(_, clusters)| *clusters > 2) {
+        let is_indexed = |file: &String| {
+            [".mka", ".webm"].iter().any(|ending| file.ends_with(ending)) && stated(&fixture(file)) == Seeking::Direct
+        };
+        let files: Vec<_> = files().into_iter().filter(is_indexed).collect();
+        assert!(files.len() > 5);
+        for file in files {
             let mut bytes = fixture(&file);
-            assert_eq!(stated(&bytes), Seeking::Direct, "{file}");
             // The index is still there, but the beginning does not tell of it: it has another entry for the description instead.
-            replace(
-                &mut bytes,
-                &[0x53, 0xab, 0x84, 0x1c, 0x53, 0xbb, 0x6b],
-                &[0x53, 0xab, 0x84, 0x15, 0x49, 0xa9, 0x66],
-            );
+            relist(&mut bytes, CUES, [0x15, 0x49, 0xa9, 0x66], None);
             assert_eq!((stated(&bytes), measured(&bytes)), (Seeking::ReadThrough, Seeking::ReadThrough), "{file}");
+        }
+    }
+
+    #[test]
+    fn an_index_with_a_single_place_does_not_help() {
+        for file in ["mka-ac3.mka", "mka-two.mka"] {
+            let mut bytes = fixture(file);
+            assert_eq!(stated(&bytes), Seeking::Direct, "{file}");
+            // All points but the first become padding.
+            points(&bytes)[1..].iter().for_each(|point| bytes[*point] = 0xec);
+            assert_eq!((stated(&bytes), measured(&bytes)), (Seeking::ReadThrough, Seeking::ReadThrough), "{file}");
+        }
+        let mut bytes = fixture("mka-two.mka");
+        let second = points(&bytes)[1];
+        // Or they are of the other track.
+        replace(&mut bytes[second..], &[0xf7, 0x81, 1, 0xf1], &[0xf7, 0x81, 2, 0xf1]);
+        assert_eq!((stated(&bytes), measured(&bytes)), (Seeking::ReadThrough, Seeking::ReadThrough));
+    }
+
+    #[test]
+    fn an_index_can_be_found_by_way_of_a_second_list() {
+        let original = fixture("mka-ac3.mka");
+        // Places are counted from where the content of the segment begins, which is with the first list.
+        let origin = original.windows(4).position(|id| id == SEEK_HEAD).unwrap();
+        let index = original.windows(4).rposition(|id| id == CUES).unwrap();
+        for (id, expected) in [(CUES, Seeking::Direct), (CLUSTER, Seeking::ReadThrough)] {
+            let mut bytes = original.clone();
+            relist(&mut bytes, CUES, SEEK_HEAD, Some((original.len() - origin) as u16));
+            let place = ((index - origin) as u16).to_be_bytes();
+            let entry = [&[0x53, 0xab, 0x84], &id[..], &[0x53, 0xac, 0x82], &place].concat();
+            bytes.extend([&SEEK_HEAD[..], &[0x80 | 15, 0x4d, 0xbb, 0x80 | 12], &entry].concat());
+            assert_eq!((stated(&bytes), measured(&bytes)), (expected, expected));
+        }
+    }
+
+    #[test]
+    fn an_index_is_not_used_if_something_else_is_missing() {
+        let mut bytes = fixture("mka-ac3.mka");
+        // The tags.
+        relist(&mut bytes, [0x12, 0x54, 0xc3, 0x67], [0x12, 0x54, 0xc3, 0x67], Some(0xffff));
+        assert_eq!((stated(&bytes), measured(&bytes)), (Seeking::ReadThrough, Seeking::ReadThrough));
+    }
+
+    #[test]
+    fn an_index_before_the_sound_is_used_in_any_case() {
+        let mut bytes = fixture("mka-ac3.mka");
+        // Neither is the index listed then, nor does it matter that something else is missing.
+        relist(&mut bytes, CUES, [0x12, 0x54, 0xc3, 0x67], Some(0xffff));
+        let index = bytes.windows(4).rposition(|id| id == CUES).unwrap();
+        let sound = bytes.windows(4).position(|id| id == CLUSTER).unwrap();
+        // The clusters move back by its length.
+        let length = (bytes.len() - index) as u16;
+        for point in points(&bytes) {
+            let place = (point..).find(|at| bytes[*at..].starts_with(&[0xf1, 0x82])).unwrap() + 2;
+            let moved = u16::from_be_bytes([bytes[place], bytes[place + 1]]) + length;
+            bytes[place..][..2].copy_from_slice(&moved.to_be_bytes());
+        }
+        bytes[sound..].rotate_right(length.into());
+        assert_eq!((stated(&bytes), measured(&bytes)), (Seeking::Direct, Seeking::Direct));
+    }
+
+    #[test]
+    fn an_index_with_an_absurd_time_is_not_used() {
+        let original = fixture("mka-ac3.mka");
+        let [first, second, third, ..] = points(&original)[..] else { unreachable!() };
+        // The time of the second point gets four bytes instead of one. The checksum before the first makes room for that.
+        assert_eq!((original[first - 6], original[second + 3]), (0xbf, 0x81));
+        for (time, expected) in [(300_u32, Seeking::Direct), (100_000_001, Seeking::ReadThrough)] {
+            let (before, size) = (&original[..first - 6], original[second + 1] + 3);
+            let point = [&[0xbb, size, 0xb3, 0x84], &time.to_be_bytes()[..], &original[second + 5..third]].concat();
+            let bytes = [before, &original[first..second], &point, &original[third..], &[0xec, 0x81, 0]].concat();
+            assert_eq!(bytes.len(), original.len());
+            assert_eq!((stated(&bytes), measured(&bytes)), (expected, expected));
         }
     }
 
@@ -218,6 +301,16 @@ mod tests {
         let bytes = fixture("mka-ac3.mka");
         let bytes = &bytes[..bytes.len() * 9 / 10];
         assert_eq!((stated(bytes), measured(bytes)), (Seeking::ReadThrough, Seeking::ReadThrough));
+    }
+
+    #[test]
+    fn reading_something_ends_with_it() {
+        let bytes = fixture("mka-ac3.mka");
+        let input = open(&bytes);
+        // The first element is shorter than what is read at once here, and the second one goes on to the end.
+        assert_eq!(input.bytes_at(0, is_whole).unwrap(), bytes[..64]);
+        assert_eq!(input.bytes_at(40, is_whole).unwrap(), bytes[40..]);
+        assert_eq!(input.bytes_at(bytes.len() as u64, is_whole).unwrap(), []);
     }
 
     #[test]
