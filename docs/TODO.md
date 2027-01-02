@@ -270,7 +270,8 @@ Related: [壊れたメディア](architecture/media.md#壊れたメディア)
 
 ### ごく短い Vorbis の末尾が欠ける
 
-音全体が一つの page に収まる、ごく短い Vorbis では、FFmpeg が末尾の 128 frame（約 3 ミリ秒）を余分に削る。音が欠けるので、
+音全体が一つの page に収まる、ごく短い Vorbis では、FFmpeg が末尾を 128〜256 frame（3〜6 ミリ秒）余分に削ることがある。音の質の設定によって変わり、
+欠けない場合もある。音が欠けるので、
 [例外を認める条件](architecture/contract.md#例外を認める条件)を満たさない。
 
 確認事項:

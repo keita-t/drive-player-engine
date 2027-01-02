@@ -137,6 +137,26 @@ fn between_pages(file: &'static str, from: usize, first: usize, frames: usize) -
     Gap { file, bytes, at: end - first, frames, tolerance: 0 }
 }
 
+/// The ways to get to a frame.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    Seek,
+    Near,
+    /// How it goes on after the output was lost.
+    Back,
+}
+
+/// Goes to `frame`, which all of them lead to, as nothing has to be estimated.
+fn go(reader: &mut dyn AudioReader, way: Way, frame: usize) {
+    let frame = frame as u64;
+    let at = match way {
+        Way::Seek => reader.seek(frame),
+        Way::Near => reader.seek_near(frame).map(|landing| if landing.is_estimated { u64::MAX } else { landing.frame }),
+        Way::Back => reader.resume(frame),
+    };
+    assert_eq!(at.unwrap(), frame, "{way:?}");
+}
+
 fn all() -> Vec<Gap> {
     vec![
         // One of a whole number of blocks, and another one.
@@ -148,6 +168,8 @@ fn all() -> Vec<Gap> {
         after_a_packet("alac-a.m4a", 3, 4_096, 0, 50_000),
         after_a_packet("aac-a.m4a", 12, 1_024, 1_024, 50_000),
         after_a_packet("aac-a.m4a", 12, 1_024, 1_024, 4_410),
+        // Its decoder settles in less time than what is taken for a gap.
+        after_a_packet("mp4-eac3.mp4", 10, 1_536, 256, 50_000),
         after_a_packet("aac-a.m4a", 1, 1_024, 1_024, 50_000),
         between_fragments(1, 12_288, 50_000),
         between_fragments(2, 24_576, 2_000_000),
@@ -168,9 +190,7 @@ fn heard(bytes: &[u8], case: &str) -> Vec<f32> {
     let all = read_all(&mut *reader).unwrap();
     let end = all.len() / 2;
     for (number, target) in (0..12).map(|part| end * part / 12 + part).chain([end - 1]).enumerate() {
-        // The latter is how it goes on after the output was lost.
-        let seek = if number % 2 == 0 { AudioReader::seek } else { AudioReader::resume };
-        assert_eq!(seek(&mut *reader, target as u64).unwrap() as usize, target, "{case}");
+        go(&mut *reader, [Way::Seek, Way::Near, Way::Back][number % 3], target);
         let rest = read_all(&mut *reader).unwrap();
         assert_eq!(rest.len(), all.len() - 2 * target, "{case}, from {target}");
         assert!(largest_difference(&rest, &all[2 * target..]) < 1e-5, "{case}, from {target}");
@@ -238,7 +258,7 @@ fn what_is_damaged_leaves_a_gap() {
 #[test]
 fn what_was_before_the_beginning_is_no_gap() {
     for file in ["ogg-flac-long.oga", "vorbis-long.ogg", "opus-long.opus", "ogg-flac-a.oga", "vorbis-a.ogg"] {
-        for later in [5_000_u64, 100_000_000, 1 << 40] {
+        for later in [1_u64, 1_000, 5_000, 100_000_000, 1 << 40] {
             let bytes = change_pages(fixture(file), |_, page| {
                 let position: &mut [u8; 8] = (&mut page[6..14]).try_into().unwrap();
                 let old = u64::from_le_bytes(*position);
@@ -263,6 +283,56 @@ fn what_was_before_the_beginning_is_no_gap() {
     assert!(heard(&bytes, "a long delay") == sound[2 * MORE..]);
 }
 
+/// The time of the first page of Vorbis can also be less than there is on it. What is too much is not heard, and comes first.
+#[test]
+fn what_is_too_much_on_the_first_page_is_not_heard() {
+    for (file, much) in
+        [("vorbis-long.ogg", 1_u64), ("vorbis-long.ogg", 700), ("vorbis-long.ogg", 9_000), ("vorbis-a.ogg", 700)]
+    {
+        let bytes = change_pages(fixture(file), |_, page| {
+            let time: &mut [u8; 8] = (&mut page[6..14]).try_into().unwrap();
+            let old = u64::from_le_bytes(*time);
+            *time = old.saturating_sub(much).to_le_bytes();
+        });
+        let (case, sound) = (format!("{much} of {file}"), read_all(&mut *reader(&fixture(file))).unwrap());
+        assert_eq!(reader(&bytes).info().length, Length::Exact(sound.len() as u64 / 2 - much), "{case}");
+        assert!(heard(&bytes, &case) == sound[2 * much as usize..], "{case}");
+        // Nothing is missing at the end either if the time of the page before the last one is wrong.
+        let mut times = Vec::new();
+        change_pages(bytes.clone(), |_, page| times.push(u64::from_le_bytes(page[6..14].try_into().unwrap())));
+        let bytes = change_pages(bytes, |number, page| {
+            if number == times.len() - 2 {
+                page[6..14].copy_from_slice(&(times[number] + 7_000).to_le_bytes());
+            }
+        });
+        assert!(read_all(&mut *reader(&bytes)).unwrap() == sound[2 * much as usize..], "{case}, and a wrong time");
+    }
+}
+
+/// Of a page that is the first and the last one, what is too much comes last. FFmpeg does not cut off all of it, or a little more.
+#[test]
+fn all_on_one_page_begins_at_its_beginning() {
+    for file in ["vorbis-a.ogg", "vorbis-b.ogg", "vorbis-low.ogg", "ogg-flac-a.oga"] {
+        let (mut headers, mut segments, mut content, mut last) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        change_pages(fixture(file), |number, page| {
+            if number < 2 {
+                headers.extend_from_slice(page);
+                return;
+            }
+            let end = 27 + usize::from(page[26]);
+            segments.extend_from_slice(&page[27..end]);
+            content.extend_from_slice(&page[end..]);
+            last = page[..26].to_vec();
+        });
+        last.push(segments.len().try_into().unwrap());
+        let bytes = change_pages([headers, last, segments, content].concat(), |_, _| ());
+        let (heard, sound) = (heard(&bytes, file), read_all(&mut *reader(&fixture(file))).unwrap());
+        assert!(heard.len().abs_diff(sound.len()) <= 2 * 256, "{file}: {} and not {}", heard.len(), sound.len());
+        let common = heard.len().min(sound.len());
+        assert!(heard[..common] == sound[..common], "{file}");
+    }
+}
+
 /// Where timestamps are rather wrong than right, what there is follows each other.
 #[test]
 fn not_every_timestamp_is_believed() {
@@ -277,6 +347,29 @@ fn not_every_timestamp_is_believed() {
     let at = find(&bytes, &[0x44, 0x89, 0x88])[0] + 3;
     bytes[at..][..8].copy_from_slice(&104_f64.to_be_bytes());
     assert!(read_all(&mut *reader(&bytes)).unwrap() == sound("mka-s16.mka"), "behind the end");
+    // Or of a single page, which says when it ends, and with that when the next one begins.
+    for file in ["ogg-flac-long.oga", "opus-long.opus", "vorbis-long.ogg", "ogg-flac-a.oga", "opus-a.opus"] {
+        let expected = sound(file);
+        for (page, frames) in [(3, 10_000), (3, 100_000), (2, 10_000), (3, 100_000_000), (4, 7_000)] {
+            let bytes = change_pages(fixture(file), |number, bytes| {
+                if number == page {
+                    let time: &mut [u8; 8] = (&mut bytes[6..14]).try_into().unwrap();
+                    *time = (u64::from_le_bytes(*time) + frames).to_le_bytes();
+                }
+            });
+            let heard = read_all(&mut *reader(&bytes)).unwrap();
+            assert_eq!(heard.len(), expected.len(), "page {page} of {file} says {frames} frames more");
+            assert!(heard == expected, "page {page} of {file} says {frames} frames more");
+        }
+    }
+    // Two pages in a row, and that is behind the end.
+    let bytes = change_pages(fixture("ogg-flac-a.oga"), |number, bytes| {
+        if number == 3 || number == 4 {
+            let time: &mut [u8; 8] = (&mut bytes[6..14]).try_into().unwrap();
+            *time = (u64::from_le_bytes(*time) + 200_000).to_le_bytes();
+        }
+    });
+    assert!(read_all(&mut *reader(&bytes)).unwrap() == sound("ogg-flac-a.oga"), "two pages behind the end");
     // A single one that is wrong.
     let mut bytes = fixture("mka-s16.mka");
     lengthen_matroska(&mut bytes, 5_000);
@@ -308,11 +401,13 @@ fn where_there_is_nothing_it_is_silent() {
         let (begin, after) = (gap.at, gap.at + frames);
         let around = [begin.max(1) - 1, begin, begin + 1, begin + frames / 2, after - 1, after, after + 1, after + 700];
         for target in around.into_iter().chain((0..8).map(|part| end * part / 8 + part)).chain([end - 1]) {
-            assert_eq!(reader.seek(target as u64).unwrap() as usize, target, "{case}");
-            let rest = read_all(&mut *reader).unwrap();
-            assert_eq!(rest.len(), heard.len() - 2 * target, "{case}, from {target}");
-            let worst = largest_difference(&rest, &heard[2 * target..]);
-            assert!(worst < 1e-5, "{case}, from {target}: off by {worst}");
+            for way in [Way::Seek, Way::Near, Way::Back] {
+                go(&mut *reader, way, target);
+                let rest = read_all(&mut *reader).unwrap();
+                assert_eq!(rest.len(), heard.len() - 2 * target, "{case}, {way:?} to {target}");
+                let worst = largest_difference(&rest, &heard[2 * target..]);
+                assert!(worst < 1e-5, "{case}, {way:?} to {target}: off by {worst}");
+            }
         }
     }
 }

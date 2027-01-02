@@ -22,26 +22,34 @@ pub(super) struct Silence {
 }
 
 impl FfmpegReader {
-    /// Finds out where an Ogg file begins, the first block of which was taken for the frame `first`.
+    /// Finds out where an Ogg file begins, the first block of which was taken for the frame `first`. Returns what it is.
     ///
-    /// A recording of a broadcast can begin anywhere in it, and its timestamps are those of the broadcast. But for Opus, FFmpeg does
-    /// not notice, and takes what was before for a part of the media.
-    pub(super) fn find_beginning(&mut self, first: i64) -> Result<(), MediaError> {
+    /// That is not stated, but follows from when the first page ends. A recording of a broadcast can begin anywhere in it, and its
+    /// timestamps are those of the broadcast. And if there is more on the page than its time, what is too much comes first and is not
+    /// to be heard. But for Opus, FFmpeg does not notice.
+    pub(super) fn find_beginning(&mut self, first: i64) -> Result<i64, MediaError> {
         let Some(page) = self.input.first_page().filter(|page| page.packets > 0 && self.info.codec != "opus") else {
-            return Ok(());
+            return Ok(first);
         };
         // Nothing comes out of the first packet of Vorbis.
         let blocks = page.packets - usize::from(self.info.codec == "vorbis");
         while self.following.len() < blocks && self.look_further()? {}
         let frames: i64 = self.following.iter().take(blocks).map(|(block, _)| self.frames(block)).sum();
-        let before = self.numbering.frame_at(page.time).unwrap_or(0) - frames - first;
-        if before >= self.noticeable() {
-            self.numbering.begin_at(before);
-            if let Length::Exact(length) = &mut self.info.length {
-                *length = length.saturating_sub(before as u64);
-            }
+        let begin = self.numbering.frame_at(page.time).unwrap_or(0) - frames;
+        let before = begin - first;
+        // What is too much on the last page comes last, and FFmpeg is not exact about that.
+        if page.ends_stream && before < self.noticeable() {
+            return Ok(first);
         }
-        Ok(())
+        if before < 0 {
+            (self.counted, self.end) = (Some(begin), Some(begin));
+            return Ok(begin);
+        }
+        self.numbering.begin_at(before);
+        if let Length::Exact(length) = &mut self.info.length {
+            *length = length.saturating_sub(before as u64);
+        }
+        Ok(first)
     }
 
     /// Lets so many frames of the silence go by.
@@ -94,16 +102,8 @@ impl FfmpegReader {
             Beginning::At(first) if self.numbering.is_rounded() => first,
             _ => stated,
         };
-        let is_within = match self.info.length {
-            Length::Exact(length) => first < length as i64,
-            Length::Estimated(length) => first < length as i64 + i64::from(self.info.sample_rate),
-            Length::Unknown => true,
-        };
         let frames = first - counted;
-        if !is_within || !self.is_gap(frames) {
-            return Ok(None);
-        }
-        Ok(Some(Silence { frames, timestamp: AV_NOPTS_VALUE }))
+        Ok((self.is_within(first) && self.is_gap(frames)).then_some(Silence { frames, timestamp: AV_NOPTS_VALUE }))
     }
 
     /// As [`silence_before_next`](Self::silence_before_next), for Ogg.
@@ -111,39 +111,59 @@ impl FfmpegReader {
     /// A page states when it ends, and FFmpeg takes that for the time at which the next one begins. So that there was nothing for
     /// some time before a page is only seen from the next one, or from where the media ends.
     pub(super) fn silence_before_page(&mut self) -> Result<Option<Silence>, MediaError> {
-        let Some(begin) = self.following.front().and_then(|(_, timestamp)| self.numbering.frame_at(*timestamp)) else {
-            return Ok(None);
-        };
-        let Some((frames, end)) = self.page()? else { return Ok(None) };
-        let silence = end - frames - begin;
-        // Of the first page FFmpeg does not know when it begins, and says zero. There is nothing before that.
-        let is_first = begin <= -self.noticeable();
-        if !is_first && !self.is_gap(silence) {
-            return Ok(None);
+        let Some(&(_, timestamp)) = self.following.front() else { return Ok(None) };
+        let Some(stated) = self.numbering.frame_at(timestamp) else { return Ok(None) };
+        let Some((frames, end, next)) = self.page(0)? else { return Ok(None) };
+        let begin = end - frames;
+        let silence = begin - stated;
+        if self.is_gap(silence) && timestamp != 0 {
+            // If it was the time of this page alone that is wrong, the next one begins before it.
+            let is_wrong = self.page(next)?.is_some_and(|(frames, next_end, _)| self.is_gap(end - (next_end - frames)));
+            if is_wrong || !self.is_within(begin) {
+                return Ok(None);
+            }
+            self.following[0].1 = self.numbering.timestamp_of(begin);
+            return Ok(Some(Silence { frames: silence, timestamp }));
         }
-        let first = &mut self.following[0].1;
-        let timestamp = std::mem::replace(first, self.numbering.timestamp_of(begin + silence));
-        Ok((!is_first).then_some(Silence { frames: silence, timestamp }))
+        // Of the first page FFmpeg does not know when it begins, and says zero. And where the page before had a wrong time, this one
+        // does not begin at that, but where the other one ended.
+        let begin = match self.counted {
+            _ if timestamp == 0 => begin,
+            _ if !self.is_gap(-silence) => return Ok(None),
+            counted => counted.unwrap_or(begin),
+        };
+        self.following[0].1 = self.numbering.timestamp_of(begin);
+        Ok(None)
     }
 
-    /// How many frames there are in what follows on the same page of an Ogg file, and the number of the one after that.
-    pub(super) fn page(&mut self) -> Result<Option<(i64, i64)>, MediaError> {
-        let (mut frames, mut index) = (0, 0);
+    /// How many frames there are in what follows on the same page of an Ogg file as the block at `index`, the number of the one after
+    /// that, and the index of the block it is in.
+    fn page(&mut self, mut index: usize) -> Result<Option<(i64, i64, usize)>, MediaError> {
+        let mut frames = 0;
         while index < self.following.len() || self.look_further()? {
             let (block, timestamp) = &self.following[index];
-            if index > 0
+            if frames > 0
                 && let Some(end) = self.numbering.frame_at(*timestamp)
             {
-                return Ok(Some((frames, end)));
+                return Ok(Some((frames, end, index)));
             }
             frames += self.frames(block);
             index += 1;
         }
         // The last one ends where the media does.
         Ok(match self.info.length {
-            Length::Exact(length) if frames > 0 => Some((frames, length as i64)),
+            Length::Exact(length) if frames > 0 => Some((frames, length as i64, index)),
             _ => None,
         })
+    }
+
+    /// Whether there can be sound at the frame `number`, by what the media says about its length.
+    fn is_within(&self, number: i64) -> bool {
+        match self.info.length {
+            Length::Exact(length) => number < length as i64,
+            Length::Estimated(length) => number < length as i64 + i64::from(self.info.sample_rate),
+            Length::Unknown => true,
+        }
     }
 
     /// Whether so many frames between the end of a block and the beginning of the next one are a gap in the media. Timestamps of

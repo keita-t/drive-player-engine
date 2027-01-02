@@ -146,8 +146,8 @@ impl FfmpegReader {
         if reader.numbering.is_rounded() {
             reader.measure_blocks(-delay)?;
         }
-        reader.find_beginning(-delay)?;
-        reader.pass_over(delay)?;
+        let first = reader.find_beginning(-delay)?;
+        reader.pass_over(-first)?;
         Ok(reader)
     }
 
@@ -379,6 +379,14 @@ enum Way {
 }
 
 impl FfmpegReader {
+    /// How many more frames of sound the decoder needed to settle after it was sent to `from`.
+    ///
+    /// Silence on the way does not help it. And where there is a gap, a demuxer may have gone to behind it.
+    fn missing(&self, from: i64) -> i64 {
+        let missing = self.preroll - self.settled;
+        if from > 0 && missing > 0 && (self.silent > 0 || self.is_gap(missing)) { missing } else { 0 }
+    }
+
     /// Goes to `frame`, which is meant in that `way`, and returns where that led.
     fn go(&mut self, frame: u64, way: Way) -> Result<u64, MediaError> {
         let second = i64::from(self.info.sample_rate);
@@ -390,15 +398,10 @@ impl FfmpegReader {
         let mut earlier = VecDeque::from([0, second, 10 * second, frame as i64]);
         while let Some(back) = earlier.pop_front() {
             match self.land(from - back, frame, way) {
-                Ok(Some(landing)) => {
-                    // Silence on the way does not help the decoder to settle. And where there is a gap, a demuxer may have gone to
-                    // behind it.
-                    let short = self.preroll - self.settled;
-                    if from <= back || short <= 0 || self.silent == 0 && !self.is_gap(short) {
-                        return Ok(landing.frame);
-                    }
-                    earlier.push_front((back + short).max(2 * back).max(self.silent));
-                }
+                Ok(Some(landing)) => match self.missing(from - back) {
+                    0 => return Ok(landing.frame),
+                    missing => earlier.push_front((back + missing).max(2 * back).max(self.silent)),
+                },
                 // Going on from there is better than nothing.
                 Ok(None) => outcome = Ok(frame),
                 Err(error @ MediaError::Io(_)) => return Err(error),
@@ -423,11 +426,12 @@ impl AudioReader for FfmpegReader {
     }
 
     fn seek_near(&mut self, frame: u64) -> Result<Landing, MediaError> {
-        match self.land(frame as i64 - self.preroll, frame, Way::SeekNear) {
-            Ok(Some(landing)) => Ok(landing),
+        let from = frame as i64 - self.preroll;
+        match self.land(from, frame, Way::SeekNear) {
+            Ok(Some(landing)) if landing.is_estimated || self.missing(from) == 0 => Ok(landing),
             Err(error @ MediaError::Io(_)) => Err(error),
             // What is there is not what was expected. Everything else is tried to get to the right place.
-            Ok(None) | Err(_) => Ok(Landing { frame: self.seek(frame)?, is_estimated: false }),
+            _ => Ok(Landing { frame: self.seek(frame)?, is_estimated: false }),
         }
     }
 

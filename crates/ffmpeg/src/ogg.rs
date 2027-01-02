@@ -20,8 +20,9 @@ pub(crate) struct Page {
     /// Where it is in the file.
     pub at: u64,
     pub end: u64,
-    /// Whether it is the first one of its stream.
+    /// Whether it is the first one of its stream, and the last one.
     pub begins_stream: bool,
+    pub ends_stream: bool,
     /// The time at which it ends, as its codec counts. It is 0 for those that have no sound yet.
     pub time: i64,
     /// How many packets end on it.
@@ -40,6 +41,7 @@ impl Page {
             at,
             end: at + size as u64,
             begins_stream: header[5] & 2 != 0,
+            ends_stream: header[5] & 4 != 0,
             time: i64::from_le_bytes(header[6..14].try_into().ok()?),
             // Each segment but the last one of a packet is of the largest size.
             packets: segments.iter().filter(|size| **size < 255).count(),
