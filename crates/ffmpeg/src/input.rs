@@ -26,6 +26,8 @@ struct Cursor {
     size: u64,
     position: u64,
     failure: Option<io::Error>,
+    /// The first bytes of all, as far as they were read in one go, up to [`READ_SIZE`]; until someone takes them.
+    head: Option<Vec<u8>>,
 }
 
 impl Cursor {
@@ -36,11 +38,15 @@ impl Cursor {
         }
         let wanted = buffer.len().min(usize::try_from(left).unwrap_or(usize::MAX));
         let read = match self.bytes.read_at(self.position, &mut buffer[..wanted]) {
-            Ok(0) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the bytes end before their stated size")),
+            Ok(0) => Err(ended_early()),
             read => read,
         };
         match read {
             Ok(read) => {
+                if let Some(head) = self.head.as_mut().filter(|head| head.len() as u64 == self.position) {
+                    let missing = READ_SIZE as usize - head.len();
+                    head.extend_from_slice(&buffer[..read.min(missing)]);
+                }
                 self.position += read as u64;
                 read as c_int
             }
@@ -110,7 +116,26 @@ unsafe impl Send for Input {}
 
 impl Input {
     pub fn open(bytes: Arc<dyn ByteSource>, size: u64) -> Result<Self, MediaError> {
-        let cursor = Box::into_raw(Box::new(Cursor { bytes, size, position: 0, failure: None }));
+        Self::open_with(bytes, size, |_| ())
+    }
+
+    /// Opens a small file as if it were a large one: of that only the beginning is read, and a seek leaves out all it does not
+    /// need.
+    #[cfg(test)]
+    pub fn open_as_large(bytes: Arc<dyn ByteSource>, size: u64) -> Result<Self, MediaError> {
+        let input = Self::open_with(bytes, size, |context| context.probesize = 32)?;
+        // SAFETY: the context is open, and FFmpeg uses it only during the calls to it.
+        unsafe { (*input.io).direct = 1 };
+        Ok(input)
+    }
+
+    fn open_with(
+        bytes: Arc<dyn ByteSource>,
+        size: u64,
+        configure: impl FnOnce(&mut AVFormatContext),
+    ) -> Result<Self, MediaError> {
+        let cursor =
+            Box::into_raw(Box::new(Cursor { bytes, size, position: 0, failure: None, head: Some(Vec::new()) }));
         // SAFETY: each pointer is FFmpeg's own, checked before it is used, and freed by `drop` whatever happens next:
         // `input` owns them from the start.
         unsafe {
@@ -123,6 +148,7 @@ impl Input {
                 return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
             }
             (*context).pb = io;
+            configure(&mut *context);
             input.context = context;
             // On failure this frees the context and clears the pointer.
             let opened = avformat_open_input(&mut input.context, ptr::null(), ptr::null(), ptr::null_mut());
@@ -175,6 +201,12 @@ impl Input {
         unsafe { CStr::from_ptr((*self.format().iformat).name) }.to_string_lossy().into_owned()
     }
 
+    /// Whether the demuxer learns where the packets are only by reading them, unless it has a way of its own.
+    pub fn has_generic_index(&self) -> bool {
+        // SAFETY: as in `container`.
+        unsafe { (*self.format().iformat).flags & AVFMT_GENERIC_INDEX != 0 }
+    }
+
     pub fn is_matroska(&self) -> bool {
         self.container().starts_with("matroska")
     }
@@ -190,20 +222,54 @@ impl Input {
         self.beginning.filter(|timestamp| *timestamp != AV_NOPTS_VALUE)
     }
 
+    /// The streams that go on for some time, which a cover or another attachment does not, each with its index.
+    pub fn streams(&self) -> impl Iterator<Item = (usize, &AVStream)> {
+        let format = self.format();
+        // SAFETY: as in `select_audio`.
+        let streams = (0..format.nb_streams as usize).map(|index| (index, unsafe { &**format.streams.add(index) }));
+        streams.filter(|(_, stream)| {
+            kind(stream) != AVMEDIA_TYPE_ATTACHMENT && stream.disposition & AV_DISPOSITION_ATTACHED_PIC == 0
+        })
+    }
+
+    /// Which one of the audio streams is played.
+    pub fn audio_index(&self) -> usize {
+        self.streams().filter(|(index, stream)| *index < self.stream && kind(stream) == AVMEDIA_TYPE_AUDIO).count()
+    }
+
+    /// The first bytes of the file, which were read to open it. They are handed out once.
+    pub fn take_head(&mut self) -> Vec<u8> {
+        // SAFETY: the cursor lives as long as `self`, and FFmpeg uses it only during the calls to it.
+        unsafe { (*self.cursor).head.take() }.unwrap_or_default()
+    }
+
+    pub fn size(&self) -> u64 {
+        // SAFETY: as in `take_head`.
+        unsafe { (*self.cursor).size }
+    }
+
+    /// The bytes from `position` on, as many as FFmpeg would read at once. It does not notice.
+    pub fn bytes_at(&self, position: u64) -> io::Result<Vec<u8>> {
+        // SAFETY: as in `take_head`.
+        let cursor = unsafe { &*self.cursor };
+        let left = cursor.size.saturating_sub(position).min(READ_SIZE as u64);
+        let (mut bytes, mut filled) = (vec![0; left as usize], 0);
+        while filled < bytes.len() {
+            match cursor.bytes.read_at(position + filled as u64, &mut bytes[filled..])? {
+                0 => return Err(ended_early()),
+                read => filled += read,
+            }
+        }
+        Ok(bytes)
+    }
+
     /// How many seconds the audio has, where the container only says how long all of it is together. It begins `start` seconds
     /// into the media.
     pub fn seconds(&self, start: f64) -> Option<f64> {
         let (format, stream) = (self.format(), self.stream());
-        // SAFETY: as in `select_audio`.
-        let streams = (0..format.nb_streams as usize).map(|index| unsafe { &**format.streams.add(index) });
-        let goes_on = |stream: &AVStream| {
-            // SAFETY: as in `codec`.
-            let kind = unsafe { (*stream.codecpar).codec_type };
-            kind != AVMEDIA_TYPE_ATTACHMENT && stream.disposition & AV_DISPOSITION_ATTACHED_PIC == 0
-        };
         // SAFETY: both dictionaries belong to the context, which is open.
         let tag = |key| unsafe { tag(stream.metadata, key) };
-        let stated = if streams.filter(|stream| goes_on(stream)).count() == 1 {
+        let stated = if self.streams().count() == 1 {
             u64::try_from(format.duration).ok()? as f64 / AV_TIME_BASE
         } else {
             // The usual programs add a tag to every stream.
@@ -286,6 +352,17 @@ impl Input {
     fn failure_or(&mut self, otherwise: impl FnOnce() -> MediaError) -> MediaError {
         self.take_failure().unwrap_or_else(otherwise)
     }
+}
+
+/// What it means if there is nothing to read before the end.
+fn ended_early() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "the bytes end before their stated size")
+}
+
+/// What is in a stream.
+fn kind(stream: &AVStream) -> AVMediaType {
+    // SAFETY: as in `codec`.
+    unsafe { (*stream.codecpar).codec_type }
 }
 
 /// The value of a tag, of which the key may go on with a language.

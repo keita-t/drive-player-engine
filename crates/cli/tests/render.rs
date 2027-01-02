@@ -147,3 +147,17 @@ fn nonsense_is_answered_with_how_to_use_it() {
         assert!(lines(&output.stderr)[0].starts_with("Usage"), "{arguments:?}");
     }
 }
+
+#[test]
+fn info_tells_what_a_seek_has_to_read() {
+    for (file, expected) in [
+        ("wav-a.wav", "  a seek goes directly to the target"),
+        ("flac-a.flac", "  a seek searches for the target"),
+        ("bare.mp3", "  a seek reads everything up to the target"),
+    ] {
+        let output = dpe(&["info", file]);
+        assert!(output.status.success(), "{output:?}");
+        let lines = lines(&output.stdout);
+        assert!(lines.iter().any(|line| line == expected), "{file}: {lines:?}");
+    }
+}

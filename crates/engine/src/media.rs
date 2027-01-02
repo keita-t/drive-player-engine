@@ -97,6 +97,22 @@ impl Length {
     }
 }
 
+/// What has to be read for a seek to a place that is far from everything read before.
+///
+/// So this is about how long a seek can take where the bytes come from afar, and lets a host show that it is waiting, or
+/// fetch them ahead of time. It is not about where a seek leads: that is the right frame in any case
+/// ([`AudioReader::seek`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seeking {
+    /// Only what is close to the target. Where that is can be looked up or calculated.
+    Direct,
+    /// Short stretches from all over the media, one after the other, until the target is found between them. Together they
+    /// are a small part of a long media, but each is a read of its own.
+    Search,
+    /// Everything up to the target. What was read once does not have to be read again: after that, a seek is direct.
+    ReadThrough,
+}
+
 /// What a media turned out to be once it was opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaInfo {
@@ -114,6 +130,9 @@ pub struct MediaInfo {
     pub bit_rate: Option<u64>,
     /// How long the audio is.
     pub length: Length,
+    /// What a seek has to read. This is a property of the one media, and not of its format: some files of a format have an
+    /// index, and others have none.
+    pub seeking: Seeking,
 }
 
 /// Decoded audio: interleaved samples, nominally from -1 to 1, in the rate and channels of [`MediaInfo`].

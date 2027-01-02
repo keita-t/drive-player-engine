@@ -25,6 +25,9 @@ pub const AVSEEK_SIZE: c_int = 0x10000;
 /// For a format context: give only the timestamps the container states.
 pub const AVFMT_FLAG_NOFILLIN: c_int = 0x0010;
 
+/// Among the flags of an input format: where its packets are is only learned by reading them.
+pub const AVFMT_GENERIC_INDEX: c_int = 0x0100;
+
 /// Among the dispositions of a stream: it is one picture, such as a cover.
 pub const AV_DISPOSITION_ATTACHED_PIC: c_int = 1 << 10;
 

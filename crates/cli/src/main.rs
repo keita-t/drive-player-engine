@@ -15,6 +15,7 @@ use std::{
 
 use drive_player_engine::{
     AudioOutput, ByteOrigin, Config, Engine, Event, Item, Length, LocalFile, MediaOpener, PlaybackError, PlayingId,
+    Seeking,
 };
 use drive_player_engine_cpal::CpalOutput;
 use drive_player_engine_ffmpeg::FfmpegOpener;
@@ -176,6 +177,12 @@ fn describe(path: &str) -> Result<(), Box<dyn Error>> {
     println!("{path}");
     println!("  {} in {}, {} Hz, {} channels", info.codec, info.container, info.sample_rate, info.speakers.len());
     println!("  {frames} frames, {:.3} s{exactness}", frames as f64 / f64::from(info.sample_rate));
+    let seeking = match info.seeking {
+        Seeking::Direct => "goes directly to the target",
+        Seeking::Search => "searches for the target",
+        Seeking::ReadThrough => "reads everything up to the target",
+    };
+    println!("  a seek {seeking}");
     if let Some(bits) = info.bits_per_sample {
         println!("  {bits} bits per sample");
     }

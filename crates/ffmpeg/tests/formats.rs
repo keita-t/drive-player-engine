@@ -5,7 +5,7 @@ mod common;
 use std::{fs, io, sync::Arc};
 
 use common::{Accuracy, BrokenOff, cleanness, fixtures, largest_difference, open, read_all};
-use drive_player_engine::{Length, MediaError, PcmBlock, Speaker};
+use drive_player_engine::{Length, MediaError, PcmBlock, Seeking, Speaker};
 
 /// A little more than half a step of 16 and of 8 bits.
 const HALF_A_STEP_OF_16_BITS: f32 = 0.55 / 32_768.0;
@@ -226,6 +226,22 @@ fn a_media_does_not_have_to_begin_at_zero() {
     for target in [0, 1, 4_500, 2_000] {
         assert_eq!(reader.seek(target).unwrap(), target);
         assert!(read_all(&mut *reader).unwrap() == all[target as usize * 2..], "from frame {target}");
+    }
+}
+
+/// That it is also true is seen in `seeking.rs`, for every file.
+#[test]
+fn what_a_seek_has_to_read_is_told_for_each_file() {
+    for (file, expected) in [
+        ("amr.3gp", Seeking::Direct),
+        ("bare.amr", Seeking::ReadThrough),
+        ("mka-ac3.mka", Seeking::Direct),
+        ("bare.ac3", Seeking::ReadThrough),
+        ("flac-a.flac", Seeking::Search),
+        ("mka-flac-a.mka", Seeking::Direct),
+    ] {
+        let fixture = fixtures().into_iter().find(|fixture| fixture.file == file).unwrap();
+        assert_eq!(fixture.open().info().seeking, expected, "{file}");
     }
 }
 
