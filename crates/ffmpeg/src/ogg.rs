@@ -157,28 +157,61 @@ impl<'a> Pages<'a> {
     /// Where the recording ends that begins at `start`, if `last` is the last page of the file, and whether there is sound in it.
     pub fn end_of_recording(&mut self, start: u64, last: Page) -> io::Result<(Range<u64>, bool)> {
         // All streams of a recording begin before anything else of it.
-        let (mut streams, mut page, mut inside) = (Vec::new(), None, start);
+        let (mut streams, mut inside) = (Vec::new(), start);
         while let Some(next) = self.after(inside)?.filter(|next| next.begins_stream || streams.is_empty()) {
             streams.push(next.stream);
-            (page, inside) = (Some(next), next.end);
+            inside = next.end;
         }
         if streams.is_empty() || streams.contains(&last.stream) {
             return Ok((start..self.size, last.time != 0));
         }
-        // Halfway between a page of this recording and one that is not there is either one or the other.
         let mut outside = last.at;
+        loop {
+            let Some(found) = self.last_of(&streams, inside, outside)? else {
+                // There is nothing but its beginning.
+                return Ok((start..inside, false));
+            };
+            match self.around(found, inside)? {
+                // Then it was nothing of this recording, and what it is in is not either.
+                Some(outer) => outside = outer.at,
+                None => return Ok((start..found.end, found.time != 0)),
+            }
+        }
+    }
+
+    /// The last page of these streams that can be found between `inside`, where they still are, and `outside`, where they are not.
+    /// It may be inside of a page of something else.
+    fn last_of(&mut self, streams: &[u32], mut inside: u64, mut outside: u64) -> io::Result<Option<Page>> {
+        let (mut last, mut step) = (None, LARGEST_PAGE);
         while inside + LARGEST_PAGE < outside {
-            let middle = inside.midpoint(outside);
-            match self.after(middle)?.filter(|next| streams.contains(&next.stream)) {
-                Some(next) => (page, inside) = (Some(next), next.end),
+            // At first it goes on in larger and larger steps, as what is looked for may be close and the file long. From then on it is
+            // between two places.
+            let middle = inside.midpoint(outside).min(inside + step);
+            match self.after(middle)?.filter(|page| streams.contains(&page.stream)) {
+                Some(page) => (last, inside, step) = (Some(page), page.end, 2 * step),
                 None => outside = middle,
             }
         }
         // That may have been something inside of a page. But from one page to the next nothing is missed.
-        while let Some(next) = self.after(inside)?.filter(|next| streams.contains(&next.stream)) {
-            (page, inside) = (Some(next), next.end);
+        while let Some(page) = self.after(inside)?.filter(|page| streams.contains(&page.stream)) {
+            (last, inside) = (Some(page), page.end);
         }
-        Ok((start..inside, page.is_some_and(|page| page.time != 0)))
+        Ok(last)
+    }
+
+    /// The page that `page` is inside of, if it is in a tag for example. There is none that begins before `from`.
+    fn around(&mut self, page: Page, from: u64) -> io::Result<Option<Page>> {
+        let from = from.max(page.at.saturating_sub(LARGEST_PAGE));
+        self.look(from, (page.end - from) as usize)?;
+        let before = candidates(&self.window, from).map(|(_, other)| other).take_while(|other| other.at < page.at);
+        let around = before.filter(|other| (page.end..=self.size).contains(&other.end));
+        for other in around.collect::<Vec<_>>() {
+            self.look(from, (other.end - from) as usize)?;
+            if other.is_sound(&self.window[(other.at - from) as usize..(other.end - from) as usize]) {
+                return Ok(Some(other));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -288,6 +321,11 @@ mod tests {
         bytes[at..][..header.len()].copy_from_slice(&header);
         assert_eq!(Page::parse(&bytes[at..], 0).unwrap().end as usize, bytes.len() - at);
         assert_eq!(last_page(&bytes).map(|page| (page.stream, page.time)), Some((1, 8)));
+        // Nor does it make the last page of a recording one that is inside of something else.
+        let lookalike = [&[0; 100][..], &header_of(9, 2_000)].concat();
+        let end = [page(1, false, 9, &lookalike), page(1, false, 10, &[3; 400])].concat();
+        find(&[[recording(&[1], 90, 4_000), end].concat(), recording(&[2], 90, 4_000)]);
+
         // The one that it is inside of is damaged by that.
         let file = File(bytes, Mutex::default());
         let next = Pages::new(&file, file.0.len() as u64).after(60).unwrap();
