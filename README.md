@@ -1,8 +1,8 @@
 # drive-player-engine
 
-[![Build](https://github.com/keita-t/drive-player-engine-core/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/keita-t/drive-player-engine-core/actions/workflows/build.yml?query=branch%3Amain)
-[![Coverage](https://codecov.io/github/keita-t/drive-player-engine-core/graph/badge.svg?branch=main)](https://app.codecov.io/github/keita-t/drive-player-engine-core)
-[![License](https://img.shields.io/github/license/keita-t/drive-player-engine-core)](LICENSE)
+[![Build](https://github.com/keita-t/drive-player-engine/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/keita-t/drive-player-engine/actions/workflows/build.yml?query=branch%3Amain)
+[![Coverage](https://codecov.io/github/keita-t/drive-player-engine/graph/badge.svg?branch=main)](https://app.codecov.io/github/keita-t/drive-player-engine)
+[![License](https://img.shields.io/github/license/keita-t/drive-player-engine)](LICENSE)
 
 [DrivePlayer](https://github.com/keita-t/drive-player) のために書かれた再生エンジンですが、汎用性を重視して設計されています。Rust で書かれ、FFmpeg（LGPL 2.1 以降の範囲だけで構成）でデコードします。特定のアプリや OS には依存せず、音の出力、ファイルの読み取り、デコーダーを外から差し込んで使います。
 
