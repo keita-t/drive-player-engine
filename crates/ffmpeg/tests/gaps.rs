@@ -153,12 +153,12 @@ fn retimed(bytes: Vec<u8>, time: impl Fn(usize, u64) -> u64) -> Vec<u8> {
     })
 }
 
-/// An Ogg file with all of its sound on one page.
-fn on_one_page(file: &str) -> Vec<u8> {
-    let (mut headers, mut segments, mut content, mut last) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+/// An Ogg file with its sound on so many pages. The last one has all that the first ones do not.
+fn on_pages(count: usize, file: &str) -> Vec<u8> {
+    let (mut before, mut segments, mut content, mut last) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     change_pages(fixture(file), |number, page| {
-        if number < 2 {
-            headers.extend_from_slice(page);
+        if number < 2 + count - 1 {
+            before.extend_from_slice(page);
             return;
         }
         let end = 27 + usize::from(page[26]);
@@ -167,7 +167,7 @@ fn on_one_page(file: &str) -> Vec<u8> {
         last = page[..26].to_vec();
     });
     last.push(segments.len().try_into().unwrap());
-    change_pages([headers, last, segments, content].concat(), |_, _| ())
+    change_pages([before, last, segments, content].concat(), |_, _| ())
 }
 
 /// The ways to get to a frame.
@@ -372,6 +372,13 @@ fn what_was_before_the_beginning_is_no_gap() {
             let Length::Exact(length) = reader(&bytes).info().length else { panic!("{case}") };
             assert!(length.abs_diff(sound.len() as u64 / 2) <= 44, "{case}: {length}");
         }
+        for wrong in [2, 3, 4] {
+            let more = |number: usize| if number == wrong { 20_000 } else { 0 };
+            for (bytes, case) in both(&saying(&|number| 100_000 + more(number) + [31, 0, 44, 13][number % 4]), file) {
+                let Length::Exact(length) = reader(&bytes).info().length else { panic!("{case}") };
+                assert!(length.abs_diff(sound.len() as u64 / 2) <= 44, "{case}, with page {wrong} wrong: {length}");
+            }
+        }
         // If each of them says something else nobody knows, and then all of it is heard.
         for (bytes, case) in both(&saying(&|number| 1_000 * number as u64), file) {
             // Nor how much of the end is too much.
@@ -428,7 +435,7 @@ fn what_is_too_much_on_the_first_page_is_not_heard() {
 #[test]
 fn all_on_one_page_begins_at_its_beginning() {
     for file in ["vorbis-a.ogg", "vorbis-b.ogg", "vorbis-low.ogg", "ogg-flac-a.oga", "opus-a.opus", "opus-b.opus"] {
-        let bytes = on_one_page(file);
+        let bytes = on_pages(1, file);
         let sound = read_all(&mut *reader(&fixture(file))).unwrap();
         assert!(heard(&bytes, file) == sound, "{file}");
         // If it says that it ends before it begins, that cannot be.
@@ -441,7 +448,7 @@ fn all_on_one_page_begins_at_its_beginning() {
         assert!(all.len() >= sound.len() && all[..sound.len()] == sound, "{file} without an end");
         // It can also begin later, by which it cannot be told how much is too much.
         for later in [1, 1_000, 10_000] {
-            let bytes = retimed(on_one_page(file), |_, old| old + later);
+            let bytes = retimed(on_pages(1, file), |_, old| old + later);
             let (heard, case) = (heard(&bytes, file), format!("{file} from {later}"));
             assert_eq!(reader(&bytes).info().length, Length::Exact(heard.len() as u64 / 2), "{case}");
             assert!(heard.len() >= sound.len() && heard[..sound.len()] == sound, "{case}");
@@ -468,6 +475,19 @@ fn what_is_too_much_on_the_last_page_is_not_heard() {
             assert!(heard(&bytes, &case) == sound[..sound.len() - 2 * much as usize], "{case}");
         }
     }
+}
+
+/// Both of it at once: then the time of the last page is closer to where it would begin without the gap.
+#[test]
+fn a_gap_and_much_padding_are_not_mixed_up() {
+    const PADDING: usize = 2_500;
+    let (file, mut pages) = ("opus-a.opus", 0);
+    change_pages(fixture(file), |_, _| pages += 1);
+    let sound = read_all(&mut *reader(&fixture(file))).unwrap();
+    let gap = between_pages(file, pages - 2, 312, 4_800);
+    let bytes = retimed(gap.bytes, |page, old| old - if page == pages - 1 { PADDING as u64 } else { 0 });
+    let (before, after) = sound[..sound.len() - 2 * PADDING].split_at(2 * gap.at);
+    assert!(heard(&bytes, file) == [before, &vec![0.0; 2 * 4_800], after].concat());
 }
 
 /// The last page says when it ends, but not how much of it is only padding. With a gap before it nobody can tell one from the other:
@@ -499,6 +519,33 @@ fn a_gap_before_the_last_page_hides_its_padding() {
                 let silence = heard[before.len()..].windows(after.len()).position(|heard| heard == after);
                 let padding = frames - silence.unwrap_or_else(|| panic!("{case}: the last page is missing")) / 2;
                 assert!(padding < packet, "{case}: {padding} frames");
+            }
+        }
+    }
+}
+
+/// Where a file begins is told by three pages. There can be fewer of them, and the last one does not say how much of it is padding.
+#[test]
+fn a_few_pages_tell_as_much() {
+    for file in ["opus-a.opus", "vorbis-a.ogg", "vorbis-long.ogg", "ogg-flac-a.oga"] {
+        let sound = read_all(&mut *reader(&fixture(file))).unwrap();
+        let tenth = if file.ends_with(".opus") { 4_800 } else { 4_410 };
+        for pages in [2, 3, 4] {
+            // Less than there is padding, and more.
+            for later in [0, 1, 200, 2_500, 100_000] {
+                let case = format!("{file} on {pages} pages, from {later}");
+                let bytes = retimed(on_pages(pages, file), |_, old| old + later);
+                assert_eq!(reader(&bytes).info().length, Length::Exact(sound.len() as u64 / 2), "{case}");
+                assert!(heard(&bytes, &case) == sound, "{case}");
+                // The first page alone is wrong. Of two nobody could tell which one.
+                let bytes = retimed(on_pages(pages, file), |page, old| old + later + if page == 2 { 2_000 } else { 0 });
+                if pages > 2 {
+                    assert!(heard(&bytes, &case) == sound, "{case}, with a wrong one");
+                }
+                let gap = |page| if page == pages + 1 { tenth } else { 0 };
+                let bytes = retimed(on_pages(pages, file), |page, old| old + later + gap(page));
+                let heard = heard(&bytes, &format!("{case}, with a gap"));
+                assert_eq!(heard.len() as u64, sound.len() as u64 + 2 * tenth, "{case}, with a gap");
             }
         }
     }

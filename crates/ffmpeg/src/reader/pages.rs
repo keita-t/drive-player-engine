@@ -24,7 +24,10 @@ impl FfmpegReader {
         };
         self.page = Some(page.at);
         let begin = match self.numbering.frame_at(self.following[index].1) {
-            None if page.ends_stream => self.decode_last_page(index, page)?,
+            None if self.input.is_padded(page) => {
+                self.decode_rest()?;
+                self.date_padded(index, page)
+            }
             begin => begin,
         };
         let (_, later) = self.first_page.filter(|(place, _)| *place == page.at).unwrap_or_default();
@@ -32,9 +35,8 @@ impl FfmpegReader {
         Ok(())
     }
 
-    /// Decodes the rest of the last page, and finds out when that begins, if it can. The first block of it is the one at `index`. What
-    /// goes on for longer than the page says was only put there by the encoder, and is dropped.
-    fn decode_last_page(&mut self, index: usize, page: Page) -> Result<Option<i64>, MediaError> {
+    /// Decodes the rest of a page.
+    fn decode_rest(&mut self) -> Result<(), MediaError> {
         while self.input.is_within_page() {
             let mut block = std::mem::take(&mut self.spare);
             if self.decode_block(&mut block)?.is_none() {
@@ -42,9 +44,13 @@ impl FfmpegReader {
             }
             self.following.push_back((block, AV_NOPTS_VALUE));
         }
-        let Some(end) = self.input.end_of_page(page).and_then(|end| self.numbering.frame_at(end)) else {
-            return Ok(None);
-        };
+        Ok(())
+    }
+
+    /// Finds out when the last page begins, if it can. The first block of it is the one at `index`. What goes on for longer than the page
+    /// says was only put there by the encoder. It is dropped as soon as it is known where the file begins.
+    fn date_padded(&mut self, index: usize, page: Page) -> Option<i64> {
+        let end = self.numbering.frame_at(self.input.end_of_page(page)?)?;
         let frames = self.frames_in(index..self.following.len());
         let last = self.frames_in(self.following.len() - 1..self.following.len());
         // That is if nothing of it is only padding.
@@ -56,19 +62,19 @@ impl FfmpegReader {
         let usual = expected.iter().copied().find(|expected| (0..last).contains(&padding(expected)));
         let unusual = || expected.iter().copied().filter(|expected| (0..frames).contains(&padding(expected))).min();
         let nearest = || expected.iter().copied().min_by_key(|expected| padding(expected).abs());
-        let Some(expected) = usual.or_else(unusual).or_else(nearest) else { return Ok(None) };
+        let expected = usual.or_else(unusual).or_else(nearest)?;
 
         // Or there is a gap. It looks shorter than it is, by as much padding as there is. The very first page can begin anywhere.
         let is_first = index == 0 && !self.supposed.is_empty();
-        if begin - expected >= if is_first { 1 } else { self.noticeable() / 4 } {
+        if begin - expected >= if is_first { 1 } else { self.noticeable() / 4 + 1 } {
             self.after_gap = Some(begin);
-            return Ok(Some(begin));
+            return Some(begin);
         }
         // It cannot end before it begins.
-        if end > expected {
+        if end > expected && self.supposed.is_empty() {
             self.drop_last(expected + frames - end);
         }
-        Ok(Some(expected))
+        Some(expected)
     }
 
     /// Where the blocks before the one at `index` may end, the most likely place first.
@@ -126,6 +132,16 @@ impl FfmpegReader {
             self.following[0].1 = self.numbering.timestamp_of(self.beginning);
         }
         self.supposed.clear();
+
+        // Only now it is certain how much of the last page is heard, if that is among these. Each of them has a timestamp on its first
+        // block.
+        let index = self.following.iter().rposition(|(_, timestamp)| *timestamp != AV_NOPTS_VALUE);
+        let page = self.input.page().filter(|page| self.input.is_padded(*page));
+        if let (Some(index), Some(page)) = (index, page)
+            && let Some(begin) = self.date_padded(index, page)
+        {
+            self.following[index].1 = self.numbering.timestamp_of(begin);
+        }
         Ok(())
     }
 
@@ -153,20 +169,29 @@ impl FfmpegReader {
         while others.len() < 2 && (index < self.following.len() || self.look_further()?) {
             let (block, timestamp) = &self.following[index];
             if let Some(begin) = self.numbering.frame_at(*timestamp).filter(|_| index > 0) {
-                others.push(begin - frames);
+                // What a gap before the last page is at least longer than it looks.
+                let hidden = if self.after_gap == Some(begin) { self.noticeable() * 3 / 4 } else { 0 };
+                others.push(begin - frames + hidden);
                 self.supposed.insert(1, begin - frames);
             }
             (frames, index) = (frames + self.frames(block), index + 1);
         }
 
-        // There can be gaps between them, of which that before the last page may look shorter. And times that were written down from
-        // rounded ones are off by a little.
-        let is_gap = |first, later| self.is_gap(later - first) || self.after_gap.is_some() && later > first;
-        let goes_on = |first: i64, later: i64| first == later || is_gap(first, later);
+        // There can be gaps between them. And times that were written down from rounded ones are off by a little.
+        let goes_on = |first: i64, later: i64| first == later || self.is_gap(later - first);
         let is_near = |first: i64, other: i64| (other - first).abs() < self.noticeable();
         Ok(match others[..] {
+            [] => first,
+            [second, ..] if second == usual => usual,
+            [second, third] if second == third => {
+                if goes_on(first, second) {
+                    first
+                } else {
+                    second
+                }
+            }
             [second, ..] if second != first && is_near(usual, second) => usual,
-            _ if others.is_empty() || others.iter().any(|later| goes_on(first, *later)) => first,
+            _ if others.iter().any(|later| goes_on(first, *later)) => first,
             [second, third] if goes_on(second, third) => second,
             _ if others.iter().any(|other| is_near(first, *other)) => first,
             [second] => second,
