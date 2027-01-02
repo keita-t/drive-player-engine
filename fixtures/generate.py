@@ -109,6 +109,8 @@ LONG_SECONDS = 4
 
 # These need no second half: what makes them different has nothing to do with how they begin and end.
 SINGLES = [
+    # Encoded with other settings than the other files of Vorbis, as a recording behind those in the same file may be.
+    Format("vorbis-low", "ogg", 44_100, "lossy", ["-c:a", "libvorbis", "-q:a", "1", *OGG]),
     Format("caf-alac", "caf", 44_100, "exact", ALAC),
     Format("caf-opus", "caf", 48_000, "lossy", [*OPUS, "-f", "opus"]),
     Format("mka-aac", "mka", 44_100, "lossy", [*AAC, *MATROSKA], length="estimated"),

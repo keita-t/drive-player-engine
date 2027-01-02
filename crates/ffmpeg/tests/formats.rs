@@ -217,6 +217,66 @@ fn a_seek_goes_to_the_right_frame_after_a_shorter_block() {
     assert!(!reader.read(&mut PcmBlock::default()).unwrap());
 }
 
+/// An Ogg file as another one, whose stream has this number.
+fn with_stream(file: &str, number: u32) -> Vec<u8> {
+    let mut bytes = fs::read(common::directory().join(file)).unwrap();
+    let mut at = 0;
+    while at < bytes.len() {
+        let segments = usize::from(bytes[at + 26]);
+        let size = 27 + segments + bytes[at + 27..][..segments].iter().map(|size| usize::from(*size)).sum::<usize>();
+        let page = &mut bytes[at..][..size];
+        page[14..18].copy_from_slice(&number.to_le_bytes());
+        // The checksum is one of the page with zeros in its place.
+        page[22..26].fill(0);
+        let checksum = page.iter().fold(0_u32, |sum, byte| {
+            (0..8).fold(sum ^ u32::from(*byte) << 24, |sum, _| sum << 1 ^ if sum >> 31 == 1 { 0x04c1_1db7 } else { 0 })
+        });
+        page[22..26].copy_from_slice(&checksum.to_le_bytes());
+        at += size;
+    }
+    bytes
+}
+
+/// Complete Ogg files behind each other are one file as well. Each has timestamps of its own.
+#[test]
+fn a_chain_of_recordings_is_one_media() {
+    let fixtures = fixtures();
+    let of = |file: &str| fixtures.iter().find(|fixture| fixture.file == file).unwrap();
+    for files in [
+        &["ogg-flac-long.oga", "ogg-flac-a.oga"][..],
+        &["ogg-flac-a.oga", "ogg-flac-long.oga"],
+        &["ogg-flac-b.oga", "ogg-flac-long.oga", "ogg-flac-a.oga"],
+        &["vorbis-long.ogg", "vorbis-a.ogg"],
+        // With other settings of the encoder in between, and at the end.
+        &["vorbis-a.ogg", "vorbis-low.ogg", "vorbis-long.ogg"],
+        &["vorbis-long.ogg", "vorbis-low.ogg"],
+        &["opus-long.opus", "opus-a.opus"],
+        &["opus-a.opus", "opus-long.opus"],
+    ] {
+        let bytes: Vec<u8> =
+            files.iter().enumerate().flat_map(|(part, file)| with_stream(file, 100 + part as u32)).collect();
+        let readable = bytes.len() as u64;
+        let mut reader = open(Arc::new(BrokenOff { bytes, readable })).unwrap();
+        assert_eq!(reader.info().length, Length::Unknown, "{files:?}: nobody has added them up");
+        assert_eq!(reader.info().seeking, Seeking::ReadThrough { estimate: None }, "{files:?}");
+        let all = read_all(&mut *reader).unwrap();
+        let end = all.len() as u64 / 2;
+        let alone: Vec<_> = files.iter().flat_map(|file| read_all(&mut *of(file).open()).unwrap()).collect();
+        // Opus begins a little differently after something else, and that is gone after a moment.
+        let tolerance = if files[0].starts_with("opus") { 5e-5 } else { 0.0 };
+        assert_eq!(all.len(), alone.len(), "{files:?}");
+        assert!(largest_difference(&all, &alone) <= tolerance, "{files:?}: each is as it would be alone");
+        let seam = of(files[0]).length();
+        for target in [seam / 2, end - 1_000, seam - 1, seam, seam + 5_000, end * 2 / 3, 0, end * 9 / 10, end + 1] {
+            assert_eq!(reader.seek(target).unwrap(), target.min(end), "{files:?}");
+            let rest = read_all(&mut *reader).unwrap();
+            let expected = &all[target.min(end) as usize * 2..];
+            assert_eq!(rest.len(), expected.len(), "{files:?} from frame {target}");
+            assert!(largest_difference(&rest, expected) < 1e-5, "{files:?} from frame {target}");
+        }
+    }
+}
+
 /// Where timestamps say nothing, the frames before a target are counted from the beginning.
 #[test]
 fn a_seek_does_not_need_timestamps_to_be_right() {

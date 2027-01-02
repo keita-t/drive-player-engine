@@ -12,6 +12,7 @@ mod error;
 mod input;
 mod matroska;
 mod numbering;
+mod ogg;
 mod reader;
 mod samples;
 mod seeking;

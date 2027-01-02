@@ -18,6 +18,7 @@ pub(crate) fn seeking(input: &Input) -> Seeking {
             }
         }
         _ if input.is_steady() => Seeking::Direct,
+        _ if input.is_chained() => Seeking::ReadThrough { estimate: None },
         // A seek table of FLAC makes no difference: FFmpeg uses it only for seeks that do not have to be exact.
         "ogg" | "flac" => Seeking::Search,
         "wav" if !matches!(input.codec().as_str(), "mp2" | "mp3" | "ac3" | "dts") => Seeking::Direct,
@@ -1176,6 +1177,16 @@ mod tests {
         // FFmpeg finds an index only when it looks for one.
         let hidden = Matroska { listed: Listed::List, ..Matroska::default() }.bytes();
         assert_eq!(seeking_after(&hidden, 48_000 * 200), (READ_THROUGH, Seeking::Direct));
+    }
+
+    /// Whether an Ogg file holds several recordings is seen from what FFmpeg reads in any case.
+    #[test]
+    fn nothing_more_is_read_to_recognize_a_chain() {
+        let bytes = fixture("ogg-flac-long.oga");
+        let (size, watched) = (bytes.len() as u64, Watched::new(&bytes));
+        let input = Input::open(watched.clone(), size).unwrap();
+        assert!(!input.is_chained());
+        assert_eq!(*watched.read.lock().unwrap(), [(0, 65_536), (size - 65_307, size)]);
     }
 
     #[test]

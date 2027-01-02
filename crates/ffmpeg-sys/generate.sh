@@ -41,6 +41,7 @@ passed_along=(AVCodecID AVPixelFormat)
 readonly POINTED_TO='AV(Class|BufferRef|Program|Chapter|StreamGroup|Profile|Dictionary)'
 
 arguments=(--allowlist-type "$POINTED_TO" --opaque-type "$POINTED_TO")
+arguments+=(--allowlist-var AV_INPUT_BUFFER_PADDING_SIZE)
 for function in "${functions[@]}"; do arguments+=(--allowlist-function "$function"); done
 for name in "${passed_along[@]}"; do arguments+=(--blocklist-type "$name" --raw-line "pub type $name = ::std::os::raw::c_int;"); done
 

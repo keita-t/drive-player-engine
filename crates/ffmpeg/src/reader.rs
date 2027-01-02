@@ -378,6 +378,10 @@ fn fill(block: &mut PcmBlock, frame: &AVFrame) -> Result<(), MediaError> {
 
 /// How long the audio is, as far as the container knows.
 fn length(input: &Input, numbering: &Numbering, sample_rate: u32) -> Length {
+    if input.is_chained() {
+        // What FFmpeg states is the length of the last recording.
+        return Length::Unknown;
+    }
     let (stream, format) = (input.stream(), input.format());
     let is_from_size = format.duration_estimation_method == AVFMT_DURATION_FROM_BITRATE;
     if input.container() == "caf" && is_from_size && stream.nb_frames > 0 {

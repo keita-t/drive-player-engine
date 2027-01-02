@@ -16,7 +16,7 @@ use ffmpeg_sys::*;
 use crate::{
     contents::{Contents, ENOUGH_FOR_A_PACKET, LONGEST_TAG, find_packet},
     error::{check, message},
-    matroska,
+    matroska, ogg,
     steady::Steady,
 };
 
@@ -221,6 +221,8 @@ pub(crate) struct Input {
     /// Owned; FFmpeg has a copy of this pointer.
     cursor: *mut Cursor,
     stream: usize,
+    /// Whether it is several recordings, one after the other, each with timestamps of its own.
+    is_chained: bool,
     /// The timestamp of the stream's first packet, once it was read.
     beginning: Option<i64>,
     /// How that packet begins, and how long it is.
@@ -288,6 +290,7 @@ impl Input {
                 io,
                 cursor,
                 stream: 0,
+                is_chained: false,
                 beginning: None,
                 first: [0; 4],
                 duration: 0,
@@ -313,6 +316,12 @@ impl Input {
                 // Several packets can share one timestamp there. FFmpeg would fill in those of the others, and add up what it
                 // rounds off.
                 (*input.context).flags |= AVFMT_FLAG_NOFILLIN;
+            }
+            if input.container() == "ogg" {
+                // FFmpeg has just read both ends, and so this reads nothing more.
+                let beginning = input.look_at(0..size.min(READ_SIZE as u64))?;
+                let end = input.look_at(size.saturating_sub(ogg::LARGEST_PAGE)..size)?;
+                input.is_chained = ogg::is_chained(&beginning, &end);
             }
             let described = avformat_find_stream_info(input.context, ptr::null_mut());
             check(described).map_err(|code| input.failure_or(|| MediaError::Corrupt(message(code))))?;
@@ -368,6 +377,12 @@ impl Input {
 
     pub fn is_matroska(&self) -> bool {
         self.container().starts_with("matroska")
+    }
+
+    /// Whether it is several recordings, one after the other. Then a seek goes back to the beginning, from where everything up to
+    /// the target has to be read.
+    pub fn is_chained(&self) -> bool {
+        self.is_chained
     }
 
     /// The name of the audio's codec.
@@ -620,7 +635,10 @@ impl Input {
         }
         // FFmpeg's demuxer for CAF goes back to the first frame that is heard, and not to the encoder's delay before it, without
         // which that frame does not come out right. The one for Matroska goes there, but has the delay cut off only once.
-        if self.container() == "caf" && timestamp < 0 || self.is_matroska() && timestamp == beginning {
+        let is_before_the_first = self.container() == "caf" && timestamp < 0;
+        let is_the_first = self.is_matroska() && timestamp == beginning;
+        // Nor does a timestamp tell which of several recordings it is in.
+        if is_before_the_first || is_the_first || self.is_chained {
             // SAFETY: the cursor lives as long as `self`, and FFmpeg uses it only during the calls to it.
             let (bytes, size) = unsafe { ((*self.cursor).bytes.clone(), (*self.cursor).size) };
             *self = Self::open(bytes, size)?;

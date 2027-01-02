@@ -479,6 +479,7 @@ impl<T: Copy + Default, const N: usize> Default for __BindgenOpaqueArray8<[T; N]
         Self([<T as Default>::default(); N])
     }
 }
+pub const AV_INPUT_BUFFER_PADDING_SIZE: u32 = 64;
 pub const AV_SAMPLE_FMT_NONE: AVSampleFormat = -1;
 pub const AV_SAMPLE_FMT_U8: AVSampleFormat = 0;
 pub const AV_SAMPLE_FMT_S16: AVSampleFormat = 1;
