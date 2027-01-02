@@ -3,6 +3,7 @@
 use std::{
     ffi::{CStr, c_int, c_void},
     io,
+    ops::Range,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr, slice,
     sync::Arc,
@@ -14,6 +15,7 @@ use ffmpeg_sys::*;
 use crate::{
     error::{check, message},
     matroska,
+    steady::Steady,
 };
 
 /// How much is read at once. Every read may be a call into the host's language or a request to a server, and a
@@ -22,6 +24,13 @@ const READ_SIZE: c_int = 64 * 1024;
 
 /// By then the list at the beginning of a Matroska file has ended. Most have about a hundred bytes.
 const LIST_END: usize = 4 * 1024;
+
+/// How many seconds a cluster of a Matroska file can last: the times in it are numbers of milliseconds of 16 bits. An index that
+/// has all clusters has no longer gaps.
+const LONGEST_CLUSTER: f64 = 33.0;
+
+/// How many stretches of [`READ_SIZE`] are kept of what is read to open a media.
+const KEPT: usize = 8;
 
 /// The bytes as FFmpeg reads them: a cursor over a [`ByteSource`].
 ///
@@ -32,9 +41,7 @@ struct Cursor {
     size: u64,
     position: u64,
     failure: Option<io::Error>,
-    /// While the media is being opened: its first bytes, as far as they were read in one go, up to [`READ_SIZE`]. FFmpeg comes
-    /// back to them when it has looked at something else in between.
-    head: Option<Vec<u8>>,
+    opening: Opening,
 }
 
 impl Cursor {
@@ -45,10 +52,7 @@ impl Cursor {
         }
         let wanted = buffer.len().min(usize::try_from(left).unwrap_or(usize::MAX));
         let buffer = &mut buffer[..wanted];
-        let read = match &mut self.head {
-            None => read_some(&*self.bytes, self.position, buffer),
-            Some(head) => read_opening(&*self.bytes, self.position, buffer, head),
-        };
+        let read = self.opening.read(&*self.bytes, self.position, buffer);
         match read {
             Ok(read) => {
                 self.position += read as u64;
@@ -88,31 +92,81 @@ fn read_some(bytes: &dyn ByteSource, position: u64, buffer: &mut [u8]) -> io::Re
     }
 }
 
-/// Reads as [`read_some`] while the media is being opened, of which `head` is what its beginning is known to be.
+/// What was read to open a media: where each stretch begins, and its bytes. FFmpeg and [`Steady`] come back to them when they have
+/// looked at something else in between. Most media are opened with no more than this, and of others the first and the last stretches
+/// are kept.
+#[derive(Default)]
+struct Opening {
+    stretches: Vec<(u64, Vec<u8>)>,
+    /// From then on nothing is added, and all is given up as soon as something else is needed.
+    is_over: bool,
+}
+
+impl Opening {
+    fn read(&mut self, bytes: &dyn ByteSource, position: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        let kept = self.stretches.iter().find_map(|(start, stretch)| {
+            let from = usize::try_from(position.checked_sub(*start)?).ok()?;
+            stretch.get(from..).filter(|rest| !rest.is_empty())
+        });
+        if let Some(kept) = kept {
+            let count = kept.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&kept[..count]);
+            return Ok(count);
+        }
+        if self.is_over {
+            self.stretches = Vec::new();
+            return read_some(bytes, position, buffer);
+        }
+        let read = if position == 0 { read_beginning(bytes, buffer)? } else { read_some(bytes, position, buffer)? };
+        self.keep(position, &buffer[..read]);
+        Ok(read)
+    }
+
+    /// Up to `most` of the bytes right before `position`, as far as they were kept, and where they begin.
+    fn before(&self, position: u64, most: u64) -> (u64, Vec<u8>) {
+        let (mut from, mut bytes) = (position, Vec::new());
+        while let Some((start, stretch)) = self
+            .stretches
+            .iter()
+            .find(|(start, stretch)| position - from < most && *start < from && from <= start + stretch.len() as u64)
+        {
+            let begin = position.saturating_sub(most).max(*start);
+            bytes.splice(..0, stretch[(begin - start) as usize..(from - start) as usize].iter().copied());
+            from = begin;
+        }
+        (from, bytes)
+    }
+
+    fn keep(&mut self, position: u64, read: &[u8]) {
+        match self.stretches.last_mut() {
+            Some((start, stretch))
+                if *start + stretch.len() as u64 == position && stretch.len() + read.len() <= READ_SIZE as usize =>
+            {
+                stretch.extend_from_slice(read);
+            }
+            // A picture, for example, is read as a whole, and only once.
+            _ if read.len() > READ_SIZE as usize => {}
+            _ => self.stretches.push((position, read.to_vec())),
+        }
+        if self.stretches.len() > KEPT {
+            self.stretches.remove(1);
+        }
+    }
+}
+
+/// Reads the first bytes of a media.
 ///
 /// To find a place in a Matroska file FFmpeg needs the index, and it reads that only when it is first asked for a place. Until
 /// then nobody can tell whether there is one that helps. Everything else that the file lists it reads at once. So the index is
 /// called tags there, of which there can be any number: what it really is FFmpeg then sees for itself. All other bytes are given
 /// out as they are.
-fn read_opening(bytes: &dyn ByteSource, position: u64, buffer: &mut [u8], head: &mut Vec<u8>) -> io::Result<usize> {
-    let known = usize::try_from(position).ok().and_then(|position| head.get(position..)).unwrap_or_default();
-    if !known.is_empty() {
-        let count = known.len().min(buffer.len());
-        buffer[..count].copy_from_slice(&known[..count]);
-        return Ok(count);
+fn read_beginning(bytes: &dyn ByteSource, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut read = read_some(bytes, 0, buffer)?;
+    let may_be_matroska = |begin: &[u8]| begin.iter().zip(&matroska::HEADER).all(|(byte, expected)| byte == expected);
+    while read < LIST_END.min(buffer.len()) && may_be_matroska(&buffer[..read]) {
+        read += read_some(bytes, read as u64, &mut buffer[read..])?;
     }
-    let mut read = read_some(bytes, position, buffer)?;
-    if position == 0 {
-        let may_be_matroska =
-            |begin: &[u8]| begin.iter().zip(&matroska::HEADER).all(|(byte, expected)| byte == expected);
-        while read < LIST_END.min(buffer.len()) && may_be_matroska(&buffer[..read]) {
-            read += read_some(bytes, read as u64, &mut buffer[read..])?;
-        }
-        matroska::call_index_tags(&mut buffer[..read]);
-    }
-    if head.len() as u64 == position {
-        head.extend_from_slice(&buffer[..read.min(READ_SIZE as usize - head.len())]);
-    }
+    matroska::call_index_tags(&mut buffer[..read]);
     Ok(read)
 }
 
@@ -148,6 +202,10 @@ pub(crate) struct Input {
     stream: usize,
     /// The timestamp of the stream's first packet, once it was read.
     beginning: Option<i64>,
+    /// Tells where the packets are, if that can be calculated.
+    steady: Option<Steady>,
+    /// How many bytes may be read to get to a place, rather than calculating where it is, which takes some reads as well.
+    near: u64,
 }
 
 // SAFETY: FFmpeg's contexts may be used from any thread, by one at a time, which owning them ensures.
@@ -162,10 +220,18 @@ impl Input {
     /// need.
     #[cfg(test)]
     pub fn open_as_large(bytes: Arc<dyn ByteSource>, size: u64) -> Result<Self, MediaError> {
-        let input = Self::open_with(bytes, size, |context| context.probesize = 32)?;
+        let mut input = Self::open_with(bytes, size, |context| context.probesize = 2 * 1024)?;
+        input.near = 0;
         // SAFETY: the context is open, and FFmpeg uses it only during the calls to it.
         unsafe { (*input.io).direct = 1 };
         Ok(input)
+    }
+
+    /// Gives up all that was read so far.
+    #[cfg(test)]
+    pub fn forget_opening(&mut self) {
+        // SAFETY: as above.
+        unsafe { (*self.cursor).opening = Opening { stretches: Vec::new(), is_over: true } };
     }
 
     fn open_with(
@@ -174,13 +240,21 @@ impl Input {
         configure: impl FnOnce(&mut AVFormatContext),
     ) -> Result<Self, MediaError> {
         let cursor =
-            Box::into_raw(Box::new(Cursor { bytes, size, position: 0, failure: None, head: Some(Vec::new()) }));
+            Box::into_raw(Box::new(Cursor { bytes, size, position: 0, failure: None, opening: Opening::default() }));
         // SAFETY: each pointer is FFmpeg's own, checked before it is used, and freed by `drop` whatever happens next:
         // `input` owns them from the start.
         unsafe {
             let buffer = av_malloc(READ_SIZE as usize).cast::<u8>();
             let io = avio_alloc_context(buffer, READ_SIZE, 0, cursor.cast(), Some(read), None, Some(seek));
-            let mut input = Self { context: ptr::null_mut(), io, cursor, stream: 0, beginning: None };
+            let mut input = Self {
+                context: ptr::null_mut(),
+                io,
+                cursor,
+                stream: 0,
+                beginning: None,
+                steady: None,
+                near: READ_SIZE as u64,
+            };
             let context = avformat_alloc_context();
             if buffer.is_null() || io.is_null() || context.is_null() {
                 avformat_free_context(context);
@@ -204,7 +278,9 @@ impl Input {
                 return Err(failure);
             }
             input.select_audio()?;
-            (*input.cursor).head = None;
+            if input.is_matroska() && !input.is_indexed() {
+                input.borrow_places();
+            }
             Ok(input)
         }
     }
@@ -272,15 +348,51 @@ impl Input {
         })
     }
 
-    /// The times, in seconds, of the places in the stream that FFmpeg knows by now, in order.
-    pub fn places(&self) -> Vec<f64> {
+    /// Whether FFmpeg knows places all over the audio by now, so that there is one close before any other.
+    pub fn is_indexed(&self) -> bool {
         let unit = self.stream().time_base;
-        // SAFETY: `select_audio` chose one of the context's streams, and an entry is there until something else is done with that.
+        let seconds = |place: &AVIndexEntry| place.timestamp as f64 * f64::from(unit.num) / f64::from(unit.den);
+        let places: Vec<_> = self.places(self.stream).iter().map(seconds).collect();
+        let Some(first) = places.first() else { return false };
+        // Nothing in the media is longer than all of it.
+        let Some(length) = self.seconds(*first).or(self.seconds_of_all()) else { return false };
+        let end = first + length;
+        let next = places[1..].iter().chain([&end]);
+        let longest = (length / 2.0).min(LONGEST_CLUSTER);
+        places.iter().zip(next).all(|(place, next)| next - place <= longest)
+    }
+
+    /// The places in a stream that FFmpeg knows by now, in order.
+    fn places(&self, stream: usize) -> Vec<AVIndexEntry> {
+        // SAFETY: the stream is one of the context's, and an entry is there until something else is done with that.
         unsafe {
-            let stream = *self.format().streams.add(self.stream);
-            let entries = 0..avformat_index_get_entries_count(stream);
-            let times = entries.map(|index| (*avformat_index_get_entry(stream, index)).timestamp as f64);
-            times.map(|time| time * f64::from(unit.num) / f64::from(unit.den)).collect()
+            let stream = *self.format().streams.add(stream);
+            (0..avformat_index_get_entries_count(stream))
+                .map(|index| *avformat_index_get_entry(stream, index))
+                .collect()
+        }
+    }
+
+    /// Adds to the places in the audio that FFmpeg knows, for it to begin there instead of anywhere before.
+    pub fn add_place(&mut self, place: i64, timestamp: i64) {
+        // SAFETY: as in `places`. If there is no memory for it nothing is added.
+        unsafe {
+            av_add_index_entry(*self.format().streams.add(self.stream), place, timestamp, 0, 0, AVINDEX_KEYFRAME)
+        };
+    }
+
+    /// Has the places in other streams stand for places in the audio. What is played at the same time is close together in a file,
+    /// and where there is a video, often only that is indexed.
+    fn borrow_places(&mut self) {
+        let unit = self.stream().time_base;
+        let others = self.streams().filter(|(index, _)| *index != self.stream);
+        let places = others.flat_map(|(index, stream)| {
+            // SAFETY: plain arithmetic on valid fractions.
+            let timestamp = |place: &AVIndexEntry| unsafe { av_rescale_q(place.timestamp, stream.time_base, unit) };
+            self.places(index).into_iter().map(move |place| (place.pos, timestamp(&place)))
+        });
+        for (place, timestamp) in places.collect::<Vec<_>>() {
+            self.add_place(place, timestamp);
         }
     }
 
@@ -291,7 +403,7 @@ impl Input {
         // SAFETY: both dictionaries belong to the context, which is open.
         let tag = |key| unsafe { tag(stream.metadata, key) };
         let stated = if self.streams().count() == 1 {
-            u64::try_from(format.duration).ok()? as f64 / AV_TIME_BASE
+            self.seconds_of_all()?
         } else {
             // The usual programs add a tag to every stream.
             parse_time(tag(c"DURATION")?)?
@@ -308,6 +420,11 @@ impl Input {
             (false, true) => Some(stated),
             _ => None,
         }
+    }
+
+    /// How many seconds all of the media has together.
+    fn seconds_of_all(&self) -> Option<f64> {
+        u64::try_from(self.format().duration).ok().map(|duration| duration as f64 / AV_TIME_BASE)
     }
 
     /// Reads the next packet of the audio stream into `packet`, which holds none; `false` at the end.
@@ -327,7 +444,15 @@ impl Input {
                     // SAFETY: the packet was just read.
                     let (stream, timestamp) = unsafe { ((*packet).stream_index as usize, (*packet).pts) };
                     if stream == self.stream {
-                        self.beginning.get_or_insert(timestamp);
+                        if self.beginning.is_none() {
+                            self.beginning = Some(timestamp);
+                            // SAFETY: as above.
+                            self.steady = Steady::measure(self, unsafe { &*packet })
+                                // SAFETY: as above.
+                                .inspect_err(|_| unsafe { av_packet_unref(packet) })?;
+                            // SAFETY: as in `size`.
+                            unsafe { (*self.cursor).opening.is_over = true };
+                        }
                         return Ok(true);
                     }
                     // SAFETY: as above.
@@ -336,6 +461,60 @@ impl Input {
                 code => return Err(MediaError::Corrupt(message(code))),
             }
         }
+    }
+
+    /// Whether the place of every packet can be calculated, for all that is known.
+    pub fn is_steady(&self) -> bool {
+        self.steady.is_some()
+    }
+
+    /// Up to `most` of the bytes right before `place`, as far as they are still there from opening the media, and where they begin.
+    /// Nothing is read for this.
+    pub fn kept_before(&self, place: u64, most: u64) -> (u64, Vec<u8>) {
+        // SAFETY: as in `size`.
+        unsafe { (*self.cursor).opening.before(place, most) }
+    }
+
+    /// How many bytes there are in all.
+    pub fn size(&self) -> u64 {
+        // SAFETY: the cursor lives as long as `self`, and FFmpeg uses it only during the calls to it.
+        unsafe { (*self.cursor).size }
+    }
+
+    /// The bytes in a part of the file, as far as there are any. FFmpeg goes on from where it was.
+    pub fn look_at(&mut self, part: Range<u64>) -> Result<Vec<u8>, MediaError> {
+        // SAFETY: the context is open.
+        let next = unsafe { avio_seek(self.io, 0, libc::SEEK_CUR) };
+        let bytes = self.turn_to(part)?;
+        // SAFETY: as above.
+        unsafe { avio_seek(self.io, next, libc::SEEK_SET) };
+        Ok(bytes)
+    }
+
+    /// The bytes in a part of the file, as far as there are any. FFmpeg has to be sent elsewhere after this, and does not read the
+    /// same again if that is where they are.
+    pub fn turn_to(&mut self, part: Range<u64>) -> Result<Vec<u8>, MediaError> {
+        let mut bytes = vec![0; (part.end - part.start) as usize];
+        // SAFETY: the context is open, and `bytes` has room for as many as are asked for.
+        let read = unsafe {
+            match avio_seek(self.io, part.start as i64, libc::SEEK_SET) {
+                0.. => avio_read(self.io, bytes.as_mut_ptr(), bytes.len() as c_int),
+                _ => 0,
+            }
+        };
+        bytes.truncate(read.max(0) as usize);
+        self.take_failure().map_or(Ok(bytes), Err)
+    }
+
+    /// Whether hardly anything has to be read to get to `place`, which is that of `timestamp`, from the last one before it that
+    /// FFmpeg knows.
+    pub fn is_near(&self, place: u64, timestamp: i64) -> bool {
+        // SAFETY: as in `places`.
+        let known = unsafe {
+            let stream = *self.format().streams.add(self.stream);
+            avformat_index_get_entry_from_timestamp(stream, timestamp, AVSEEK_FLAG_BACKWARD).as_ref()
+        };
+        known.is_some_and(|known| known.pos as u64 + self.near >= place)
     }
 
     /// Moves to the last place the audio can be decoded from at or before `timestamp`.
@@ -356,6 +535,9 @@ impl Input {
             // time of one and the bytes of another.
             // SAFETY: the context is open, and this only changes what it does to packets from now on.
             unsafe { (*self.context).flags |= AVFMT_FLAG_NOFILLIN };
+        }
+        if let Some(steady) = self.steady.take() {
+            self.steady = steady.point_out(self, timestamp)?;
         }
         // SAFETY: the context is open, and the stream is one of its own.
         let code = unsafe { avformat_seek_file(self.context, self.stream as c_int, i64::MIN, timestamp, timestamp, 0) };
@@ -442,25 +624,64 @@ mod tests {
         assert_ne!(expected, bytes);
         for most in [1, 3, 64, 121, 5_000, bytes.len()] {
             let source = Slow(bytes.clone(), most);
-            let (mut head, mut read) = (Vec::new(), Vec::new());
+            let (mut opening, mut read) = (Opening::default(), Vec::new());
             while read.len() < bytes.len() {
                 let mut buffer = vec![0; bytes.len() - read.len()];
-                let count = read_opening(&source, read.len() as u64, &mut buffer, &mut head).unwrap();
+                let count = opening.read(&source, read.len() as u64, &mut buffer).unwrap();
                 read.extend_from_slice(&buffer[..count]);
             }
-            assert!(read == expected && head == expected, "{most} at once");
+            assert!(read == expected && opening.stretches == [(0, read)], "{most} at once");
         }
     }
 
     #[test]
-    fn only_the_beginning_is_kept() {
-        let bytes: Vec<u8> = (0..200).collect();
-        let mut head = Vec::new();
-        for position in [0, 100, 10, 20, 0, 120, 30] {
-            let mut buffer = [0; 10];
-            let count = read_opening(&Slow(bytes.clone(), 10), position, &mut buffer, &mut head).unwrap();
-            assert_eq!(buffer[..count], bytes[position as usize..][..count]);
+    fn what_is_read_to_open_a_media_is_kept_until_it_is_no_longer_needed() {
+        let size = READ_SIZE as usize;
+        let bytes: Vec<u8> = (0..30 * size).map(|at| (at / 1_000) as u8).collect();
+        let source = Slow(bytes.clone(), size);
+        let mut opening = Opening::default();
+        let read = |opening: &mut Opening, position: usize| {
+            let mut buffer = vec![0; size];
+            let count = opening.read(&source, position as u64, &mut buffer).unwrap();
+            assert!(count > 0 && buffer[..count] == bytes[position..][..count], "at {position}");
+            count
+        };
+        // What was read before is given out as far as it goes.
+        assert_eq!(read(&mut opening, 0), size);
+        assert_eq!(read(&mut opening, 5 * size), size);
+        assert_eq!((read(&mut opening, 100), read(&mut opening, 6 * size - 1)), (size - 100, 1));
+        assert_eq!(opening.stretches.len(), 2);
+        // The first stretch and the last ones are kept.
+        for number in 6..20 {
+            read(&mut opening, number * size);
         }
-        assert_eq!(head, bytes[..40]);
+        let kept: Vec<_> = opening.stretches.iter().map(|(start, _)| *start as usize / size).collect();
+        assert_eq!(kept, [0, 13, 14, 15, 16, 17, 18, 19]);
+        opening.is_over = true;
+        assert_eq!(read(&mut opening, 18 * size + 1), size - 1);
+        assert_eq!(opening.stretches.len(), KEPT);
+        read(&mut opening, 20 * size);
+        assert!(opening.stretches.is_empty());
+    }
+
+    #[test]
+    fn what_was_kept_is_found_backwards_from_where_it_ends() {
+        let stretches =
+            vec![(0, vec![9; 10]), (100, (100..110).collect()), (110, (110..130).collect()), (140, vec![7; 5])];
+        let opening = Opening { stretches, is_over: false };
+        assert_eq!(opening.before(128, 5), (123, (123..128).collect()));
+        // Over from one to the other, and up to where nothing was kept.
+        assert_eq!(opening.before(115, 10), (105, (105..115).collect()));
+        assert_eq!(opening.before(130, 100), (100, (100..130).collect()));
+        assert_eq!(opening.before(4, 100), (0, vec![9; 4]));
+        assert_eq!((opening.before(140, 10), opening.before(0, 10)), ((140, vec![]), (0, vec![])));
+    }
+
+    #[test]
+    fn a_large_part_is_not_kept() {
+        let size = READ_SIZE as usize + 1;
+        let mut opening = Opening::default();
+        assert_eq!(opening.read(&Slow(vec![7; size], size), 0, &mut vec![0; size]).unwrap(), size);
+        assert!(opening.stretches.is_empty());
     }
 }

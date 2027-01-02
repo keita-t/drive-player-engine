@@ -2653,6 +2653,12 @@ unsafe extern "C" {
         >,
     ) -> *mut AVIOContext;
     pub fn avio_context_free(s: *mut *mut AVIOContext);
+    pub fn avio_seek(s: *mut AVIOContext, offset: i64, whence: ::core::ffi::c_int) -> i64;
+    pub fn avio_read(
+        s: *mut AVIOContext,
+        buf: *mut ::core::ffi::c_uchar,
+        size: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
     pub fn avformat_version() -> ::core::ffi::c_uint;
     pub fn av_demuxer_iterate(opaque: *mut *mut ::core::ffi::c_void) -> *const AVInputFormat;
     pub fn avformat_alloc_context() -> *mut AVFormatContext;
@@ -2684,6 +2690,19 @@ unsafe extern "C" {
     pub fn avformat_close_input(s: *mut *mut AVFormatContext);
     pub fn avformat_index_get_entries_count(st: *const AVStream) -> ::core::ffi::c_int;
     pub fn avformat_index_get_entry(st: *mut AVStream, idx: ::core::ffi::c_int) -> *const AVIndexEntry;
+    pub fn avformat_index_get_entry_from_timestamp(
+        st: *mut AVStream,
+        wanted_timestamp: i64,
+        flags: ::core::ffi::c_int,
+    ) -> *const AVIndexEntry;
+    pub fn av_add_index_entry(
+        st: *mut AVStream,
+        pos: i64,
+        timestamp: i64,
+        size: ::core::ffi::c_int,
+        distance: ::core::ffi::c_int,
+        flags: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
     pub fn av_opt_set(
         obj: *mut ::core::ffi::c_void,
         name: *const ::core::ffi::c_char,

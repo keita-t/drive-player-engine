@@ -175,6 +175,9 @@ impl Engine {
 
     /// Goes on with the playing `playing`, which has to be the current one, from `position`, or from its end if that is
     /// past it. A playing that failed is tried again from there.
+    ///
+    /// That is exact in all media that are made as usual. In exceptional ones it can be off without anyone knowing, as only reading
+    /// everything up to there would tell ([`AudioReader::seek`](crate::AudioReader::seek)).
     pub fn seek(&self, playing: PlayingId, position: Duration) -> Result<(), NotCurrent> {
         self.shared.with_session(|session, now| session.seek(playing, position, now))
     }

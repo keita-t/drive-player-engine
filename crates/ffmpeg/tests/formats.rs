@@ -95,6 +95,31 @@ fn a_seek_gives_the_same_frames_as_playing_up_to_there() {
     }
 }
 
+/// The fixtures are so short that to get to any place in them all before it is read. Here it is not.
+#[test]
+fn a_seek_to_a_calculated_place_gives_the_same_frames() {
+    for (file, head) in [("bare.ac3", 0), ("bare.eac3", 0), ("bare.amr", 6)] {
+        let fixture = fixtures().into_iter().find(|fixture| fixture.file == file).unwrap();
+        let bytes = fs::read(common::directory().join(file)).unwrap();
+        let bytes = [&bytes[..head], &bytes[head..].repeat(600_000 / bytes.len())].concat();
+        let readable = bytes.len() as u64;
+        let source = Arc::new(BrokenOff { bytes, readable });
+        let all = read_all(&mut *open(source.clone()).unwrap()).unwrap();
+        let frames = (all.len() / fixture.channels) as u64;
+        for target in [frames / 3, frames / 2 + 1, frames * 9 / 10, frames - 1_000] {
+            let mut reader = open(source.clone()).unwrap();
+            assert_eq!(reader.seek(target).unwrap(), target, "{file}");
+            let rest = read_all(&mut *reader).unwrap();
+            let expected = &all[target as usize * fixture.channels..];
+            assert_eq!(rest.len(), expected.len(), "{file} from frame {target}");
+            let worst = largest_difference(&rest, expected);
+            assert!(worst < 1e-4, "{file} from frame {target}: off by {worst}");
+        }
+        // Behind the end, where it would also be calculated, there is nothing.
+        assert_eq!(open(source).unwrap().seek(frames + 10_000).unwrap(), frames, "{file}");
+    }
+}
+
 #[test]
 fn past_the_end_there_is_nothing() {
     for fixture in fixtures() {
@@ -234,9 +259,11 @@ fn a_media_does_not_have_to_begin_at_zero() {
 fn what_a_seek_has_to_read_is_told_for_each_file() {
     for (file, expected) in [
         ("amr.3gp", Seeking::Direct),
-        ("bare.amr", Seeking::ReadThrough),
+        ("bare.amr", Seeking::Direct),
         ("mka-ac3.mka", Seeking::Direct),
-        ("bare.ac3", Seeking::ReadThrough),
+        ("bare.aac", Seeking::ReadThrough),
+        ("mp3-cbr-a.mp3", Seeking::Direct),
+        ("mp3-vbr-a.mp3", Seeking::ReadThrough),
         ("flac-a.flac", Seeking::Search),
         ("mka-flac-a.mka", Seeking::Direct),
     ] {
