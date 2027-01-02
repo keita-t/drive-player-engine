@@ -70,18 +70,21 @@ impl FfmpegReader {
         let begin = end - frames;
         let expected = self.ends_before(index);
         let padding = |expected: &i64| expected - begin;
-        let likely = expected.iter().copied().find(|expected| (0..=usual).contains(&padding(expected)));
-        let possible = || expected.iter().copied().filter(|expected| (0..=most).contains(&padding(expected))).min();
-        let nearest = || expected.iter().copied().min_by_key(|expected| padding(expected).abs());
-        let expected = likely.or_else(possible).or_else(nearest)?;
-
         // Or there is a gap. It looks shorter than it is, by as much padding as there is. The very first page can begin anywhere.
         let least = match usual {
             _ if is_first => 1,
             0 => self.noticeable(),
             _ => self.noticeable() / 4 + 1,
         };
-        if begin - expected >= least {
+        let is_after_gap = |expected: &i64| begin - expected >= least;
+
+        let likely = expected.iter().copied().find(|expected| (0..=usual).contains(&padding(expected)));
+        let possible = || expected.iter().copied().filter(|expected| (0..=most).contains(&padding(expected))).min();
+        // As long as it is not known where the file begins, that is the first one of these that goes together with this page.
+        let after_gap = || expected.iter().copied().find(is_after_gap).filter(|_| !self.supposed.is_empty());
+        let nearest = || expected.iter().copied().min_by_key(|expected| padding(expected).abs());
+        let expected = likely.or_else(possible).or_else(after_gap).or_else(nearest)?;
+        if is_after_gap(&expected) {
             self.after_gap = Some(begin);
             return Some(begin);
         }
@@ -134,12 +137,15 @@ impl FfmpegReader {
         } else if !self.look_further()? {
             return Ok(());
         }
-        let page = self.page;
+        let (page, said) = (self.page, self.input.page());
         let first = self.numbering.frame_at(self.following[0].1).unwrap_or(usual);
         // What is too much on a page that is also the last one comes last.
-        let is_last = self.input.page().is_some_and(|page| page.ends_stream);
+        let is_last = said.is_some_and(|page| page.ends_stream);
         if first != usual && !(is_last && first < usual) {
-            let begin = self.confirm_beginning(first)?;
+            // No page with sound ends at zero, though some programs write that. And that of Opus does not begin before it.
+            let end = said.and_then(|page| self.input.end_of_page(page)).unwrap_or(0);
+            let is_valid = if self.info.codec == "opus" { first > usual } else { end > 0 };
+            let begin = self.confirm_beginning(is_valid.then_some(first))?;
             self.begin_at(begin);
             let later = self.numbering.frame_at(self.following[0].1).map_or(0, |first| self.beginning - first);
             self.first_page = page.map(|page| (page, later));
@@ -160,13 +166,14 @@ impl FfmpegReader {
         Ok(())
     }
 
-    /// Has the first block begin at the frame `first`, or at zero if that is later, which is then where the media begins.
+    /// Has the first block begin at the frame `first`, or at zero if that is later, which is then where the media begins. The sound of Opus
+    /// always does, whatever its times begin with.
     fn begin_at(&mut self, first: i64) {
         let before = first - self.beginning;
-        if before > 0 {
+        if before > 0 || self.info.codec == "opus" {
             self.numbering.begin_at(before);
             if let Length::Exact(length) = &mut self.info.length {
-                *length = length.saturating_sub(before as u64);
+                *length = length.saturating_add_signed(-before);
             }
         } else {
             self.beginning = first;
@@ -174,11 +181,11 @@ impl FfmpegReader {
         (self.counted, self.end) = (Some(self.beginning), Some(self.beginning));
     }
 
-    /// Where the file begins if by its first page that is the frame `first`, and not the usual one. That page alone may be wrong, so that
-    /// the next two are asked as well.
-    fn confirm_beginning(&mut self, first: i64) -> Result<i64, MediaError> {
+    /// Where the file begins if by its first page that is the frame `first`, and not the usual one, or if that page does not tell. It is
+    /// so if that goes together with what the next two say. Otherwise one of them is wrong.
+    fn confirm_beginning(&mut self, first: Option<i64>) -> Result<i64, MediaError> {
         let usual = self.beginning;
-        self.supposed = vec![first, usual];
+        self.supposed = first.into_iter().chain([usual]).collect();
         let (mut others, mut frames, mut index) = (Vec::new(), 0, 0);
         while others.len() < 2 && (index < self.following.len() || self.look_further()?) {
             let (block, timestamp) = &self.following[index];
@@ -186,22 +193,27 @@ impl FfmpegReader {
                 // What a gap before the last page is at least longer than it looks.
                 let hidden = if self.after_gap == Some(begin) { self.noticeable() * 3 / 4 } else { 0 };
                 others.push(begin - frames + hidden);
-                self.supposed.insert(1, begin - frames);
+                self.supposed.insert(self.supposed.len() - 1, begin - frames);
             }
             (frames, index) = (frames + self.frames(block), index + 1);
         }
 
-        // There can be gaps between them. And times that were written down from rounded ones are off by a little.
-        // But if the first page ends before all of it can have been heard, it is rather that which is wrong.
-        let goes_on = |first: i64, later: i64| first == later || first > usual && self.is_gap(later - first);
+        let goes_on = |first: &i64, later: &i64| first == later || self.is_gap(later - first);
+        // Times that were written down from rounded ones are off by a little.
         let is_near = |first: i64, other: i64| (other - first).abs() < self.noticeable();
-        let fits = |first: i64, later: i64| goes_on(first, later) || is_near(first, later);
-        Ok(match others[..] {
-            [] => first,
-            [second, third] if second == third && !goes_on(first, second) => second,
-            [second, ..] if second != first && is_near(usual, second) => usual,
-            _ if others.iter().any(|later| fits(first, *later)) => first,
-            [second, ..] => second,
+        Ok(match (first, &others[..]) {
+            (Some(first), others)
+                if [first].iter().chain(others).is_sorted_by(|first, later| goes_on(first, later)) =>
+            {
+                first
+            }
+            (_, []) => usual,
+            (_, [second, third]) if second == third => *second,
+            (_, [second, ..]) if first != Some(*second) && is_near(usual, *second) => usual,
+            (Some(first), others) if others.iter().any(|later| goes_on(&first, later) || is_near(first, *later)) => {
+                first
+            }
+            (_, [second, ..]) => *second,
         })
     }
 }

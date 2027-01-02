@@ -344,7 +344,7 @@ fn what_was_before_the_beginning_is_no_gap() {
             let expected = [&sound[..first], &vec![0.0; 2 * 50_000], &sound[first..]].concat();
             assert!(heard(&bytes, &format!("a gap behind the first page of {case}")) == expected, "{case}");
         }
-        // But if all of it would come before the beginning, it is rather wrong. Some programs write no time on it.
+        // No page with sound ends at zero, though some programs write that on the first one.
         let none = retimed(fixture(file), |number, old| if number == 2 { 0 } else { old + 400_000_000 });
         for (bytes, case) in both(&none, file) {
             assert_eq!(reader(&bytes).info().length, length, "{case}, without a time on the first page");
@@ -418,6 +418,61 @@ fn what_was_before_the_beginning_is_no_gap() {
     let sound = read_all(&mut *reader(&fixture("opus-long.opus"))).unwrap();
     assert_eq!(reader(&bytes).info().length, Length::Exact((sound.len() / 2 - MORE) as u64));
     assert!(heard(&bytes, "a long delay") == sound[2 * MORE..]);
+}
+
+/// What comes before the beginning and a gap behind the first page are both told by the times, and go together.
+#[test]
+fn what_is_too_much_on_the_first_page_does_not_hide_a_gap() {
+    for (file, much, gap) in [
+        ("vorbis-long.ogg", 288, 4_410),
+        ("vorbis-long.ogg", 288, 50_000),
+        ("vorbis-long.ogg", 9_000, 50_000),
+        // Then the other pages say the same as if there was neither.
+        ("vorbis-long.ogg", 9_000, 9_000),
+        ("vorbis-a.ogg", 288, 4_410),
+        // The rule for Vorbis was also that for FLAC at first.
+        ("ogg-flac-long.oga", 288, 50_000),
+    ] {
+        let sound = read_all(&mut *reader(&fixture(file))).unwrap();
+        let mut times = Vec::new();
+        change_pages(fixture(file), |_, page| times.push(u64::from_le_bytes(page[6..14].try_into().unwrap()) as usize));
+        let bytes = retimed(fixture(file), |page, old| old - much + if page == 2 { 0 } else { gap });
+        let first = 2 * times[2];
+        let expected = [&sound[2 * much as usize..first], &vec![0.0; 2 * gap as usize], &sound[first..]].concat();
+        for (bytes, case) in both(&bytes, &format!("{much} too much and a gap of {gap} in {file}")) {
+            assert_eq!(reader(&bytes).info().length, Length::Exact(expected.len() as u64 / 2), "{case}");
+            assert!(heard(&bytes, &case) == expected, "{case}");
+        }
+        // However long that is.
+        let day = 24 * 3_600 * 44_100;
+        let bytes = retimed(fixture(file), |page, old| old - much + if page == 2 { 0 } else { day });
+        let mut reader = reader(&bytes);
+        assert_eq!(reader.info().length, Length::Exact(sound.len() as u64 / 2 - much + day), "{file}");
+        for way in [Way::Seek, Way::Near, Way::Back] {
+            go(&mut *reader, way, times[2] + (day - much) as usize);
+            let rest = read_all(&mut *reader).unwrap();
+            assert_eq!(rest.len(), sound.len() - first, "{file}");
+            assert!(largest_difference(&rest, &sound[first..]) < 1e-5, "{file}");
+        }
+    }
+    // Also if there is only the last page to tell.
+    for (file, much) in [("vorbis-a.ogg", 3_927), ("ogg-flac-a.oga", 1_598), ("ogg-flac-a.oga", 4_166)] {
+        let sound = read_all(&mut *reader(&fixture(file))).unwrap();
+        let bytes = retimed(on_pages(2, file), |page, old| old - much + if page == 2 { 0 } else { 4_410 });
+        let heard = heard(&bytes, file);
+        assert_eq!(heard.len() as u64, sound.len() as u64 + 2 * (4_410 - much), "{file}, without {much}");
+        assert!(heard[..1_000] == sound[2 * much as usize..][..1_000], "{file}, without {much}");
+    }
+    // Opus does not allow for that, and nothing is lost.
+    let sound = read_all(&mut *reader(&fixture("opus-long.opus"))).unwrap();
+    for much in [288, 9_000] {
+        let bytes = retimed(fixture("opus-long.opus"), |_, old| old - much);
+        assert_eq!(reader(&bytes).info().length, Length::Exact(sound.len() as u64 / 2), "{much} too much of Opus");
+        assert!(heard(&bytes, &format!("{much} too much of Opus")) == sound);
+        // Nor is there a gap if it is only the first page that says so.
+        let bytes = retimed(fixture("opus-long.opus"), |page, old| old - if page == 2 { much } else { 0 });
+        assert!(heard(&bytes, &format!("{much} too much on the first page of Opus")) == sound);
+    }
 }
 
 /// The time of the first page of Vorbis can also be less than there is on it. What is too much is not heard, and comes first.
