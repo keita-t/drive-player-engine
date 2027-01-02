@@ -42,7 +42,7 @@ fn listed_index(bytes: &[u8]) -> Option<Range<usize>> {
 fn elements(bytes: &[u8], part: Range<usize>) -> impl Iterator<Item = (u64, Range<usize>)> {
     let mut at = part.start;
     std::iter::from_fn(move || {
-        let (id, content) = element(bytes, at).filter(|(_, content)| content.start <= part.end)?;
+        let (id, content) = element(bytes, at).filter(|(_, content)| content.end <= part.end)?;
         at = content.end;
         Some((id, content))
     })
@@ -132,6 +132,25 @@ mod tests {
         ] {
             assert_eq!(changed(&bytes), bytes);
         }
+    }
+
+    #[test]
+    fn nothing_is_changed_that_reaches_out_of_what_holds_it() {
+        let whole = file(&list(&[CUES], 1), false);
+        let begin = file(&[], false).len();
+        // The lengths of the list, and of its entry: both are too short for the ID of the index by then.
+        for length in [begin + 4, begin + 4 + 1 + 2] {
+            let id = whole.windows(4).position(|bytes| bytes == CUES).unwrap();
+            for inside in 0..id + 4 - (length + 1) {
+                let mut bytes = whole.clone();
+                bytes[length] = 0x80 | inside as u8;
+                assert_eq!(changed(&bytes), bytes, "{inside} bytes at {length}");
+            }
+        }
+        // Nor does the list reach out of the file's segment.
+        let mut bytes = file(&list(&[CUES], 1), true);
+        bytes[begin - 1 + 7] -= 1;
+        assert_eq!(changed(&bytes), bytes);
     }
 
     #[test]
