@@ -1081,3 +1081,31 @@ fn where_an_earlier_seek_has_led_does_not_matter_any_more() {
     studio.finish_record_steps(1);
     assert!(!studio.snapshot().is_estimated);
 }
+
+#[test]
+fn what_a_seek_shows_about_the_media_is_told_from_then_on() {
+    let seeking = |studio: &mut Studio| studio.snapshot().info.unwrap().seeking;
+    let shown = Seeking::ReadThrough { estimate: None };
+    let mistaken = || TestMedia { is_mistaken: true, ..TestMedia::new(1, 20 * SECOND) };
+    let mut studio = Studio::new();
+    let first = studio.load(mistaken().item(), true);
+    studio.pass_time(ms(300));
+    assert_eq!(seeking(&mut studio), Seeking::Direct);
+    studio.stalled = true;
+    studio.seek(first, ms(10_000)).unwrap();
+    studio.record_steps(0);
+    // Even if it is wanted somewhere else when the recorder gets there.
+    studio.seek(first, ms(12_000)).unwrap();
+    assert_eq!(seeking(&mut studio), Seeking::Direct);
+    studio.finish_record_steps(1);
+    assert_eq!(seeking(&mut studio), shown);
+    studio.stalled = false;
+    studio.pass_time(ms(300));
+    let info = studio.snapshot().info.unwrap();
+    assert_eq!((info.seeking, info.sample_rate, info.length), (shown, RATE, Length::Exact(20 * SECOND)));
+
+    // One that has to go somewhere to begin shows it at once.
+    studio.load(mistaken().item().starting_at(ms(5_000)), true);
+    studio.pass_time(ms(300));
+    assert_eq!(seeking(&mut studio), shown);
+}

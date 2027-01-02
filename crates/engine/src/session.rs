@@ -119,7 +119,7 @@ pub enum Event {
     Opened {
         /// Whose media it is.
         playing: PlayingId,
-        /// What it is.
+        /// What it is, as far as the opening has shown.
         info: Arc<MediaInfo>,
     },
     /// The first sound of a playing is being heard. Once per playing.
@@ -176,7 +176,8 @@ pub struct Snapshot {
     pub buffered: Duration,
     /// How long the media is, as far as is known.
     pub duration: Option<Duration>,
-    /// What the media is, once it was opened.
+    /// What the media is, once it was opened. If a seek has shown that the next one has to read more or less than was thought, it
+    /// says so from then on.
     pub info: Option<Arc<MediaInfo>>,
 }
 
@@ -564,14 +565,18 @@ impl Session {
         self.tick(now);
     }
 
-    /// The recorder has found where a voice begins that need not be exact.
+    /// The recorder has found where a voice begins.
     pub fn landed(&mut self, landed: &Landed, now: Instant) {
         self.tick(now);
-        if self.deck.as_ref().is_some_and(|deck| deck.cut.edition == landed.edition)
-            && let Some(track) =
-                [&mut self.current, &mut self.next].into_iter().flatten().find(|track| track.id == landed.id)
-        {
+        let edition = self.deck.as_ref().map(|deck| deck.cut.edition);
+        let mut tracks = [&mut self.current, &mut self.next].into_iter().flatten();
+        let Some(track) = tracks.find(|track| track.id == landed.id) else { return };
+        if edition == Some(landed.edition) {
             track.is_estimated = landed.is_estimated;
+        }
+        // This is about the media, and holds even if the sound is wanted from somewhere else by now.
+        if let Some(info) = track.info.as_mut().filter(|info| info.seeking != landed.seeking) {
+            *info = Arc::new(MediaInfo { seeking: landed.seeking, ..(**info).clone() });
         }
     }
 

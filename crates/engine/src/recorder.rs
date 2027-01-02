@@ -17,7 +17,7 @@ use std::{
 
 use crate::{
     convert::Converter,
-    media::{Aim, AudioReader, Landing, Length, MediaError, MediaInfo, PcmBlock},
+    media::{Aim, AudioReader, Landing, Length, MediaError, MediaInfo, PcmBlock, Seeking},
     mix::Mixer,
     output::StreamSpec,
     session::PlayingId,
@@ -248,7 +248,7 @@ pub(crate) struct Written {
     pub failure: Option<MediaError>,
 }
 
-/// A voice that need only begin near its start has gone there.
+/// A voice has gone to where it begins.
 #[derive(Debug)]
 pub(crate) struct Landed {
     pub id: PlayingId,
@@ -256,6 +256,8 @@ pub(crate) struct Landed {
     pub edition: Edition,
     /// Whether it is only about there.
     pub is_estimated: bool,
+    /// What a seek has to read, as this one has shown.
+    pub seeking: Seeking,
 }
 
 /// What follows a voice that has been written to its end.
@@ -380,9 +382,9 @@ impl Recorder {
         let Some(part) = part else { return Step::Idle };
         let channels = usize::from(desk.spec.channels);
         let found = part.find_beginning();
-        if matches!(found, Ok(true)) && part.voice.aim == Aim::Near {
-            let (id, is_estimated) = (part.voice.id, part.voice.is_estimated());
-            director.landed(Landed { id, edition: desk.tape.edition(), is_estimated });
+        if matches!(found, Ok(true)) {
+            let (id, is_estimated, seeking) = (part.voice.id, part.voice.is_estimated(), part.voice.info().seeking);
+            director.landed(Landed { id, edition: desk.tape.edition(), is_estimated, seeking });
         }
         let failure = match found.and_then(|_| part.read(&mut self.block)) {
             Ok(true) => {

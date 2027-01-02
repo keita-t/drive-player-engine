@@ -121,8 +121,8 @@ impl Length {
 /// What has to be read for a seek to a place that is far from everything read before.
 ///
 /// So this is about how long a seek can take where the bytes come from afar, and lets a host show that it is waiting, or
-/// fetch them ahead of time. It is not about where a seek leads: that is the right frame in any case, unless a host asks for
-/// less ([`Aim::Near`]).
+/// fetch them ahead of time. It is not about where a seek leads: that is the right frame in all media that are made as usual,
+/// whatever the answer is ([`AudioReader::seek`]), unless a host asks for less ([`Aim::Near`]).
 ///
 /// It can be relied on for media as they are usually made. Where one is broken or so unusual that nobody can tell without
 /// reading it, the answer is [`ReadThrough`](Self::ReadThrough): then a seek takes no longer than is expected, but maybe less.
@@ -167,6 +167,9 @@ pub struct MediaInfo {
     pub length: Length,
     /// What a seek has to read. This is a property of the one media, and not of its format: some files of a format have an
     /// index, and others have none.
+    ///
+    /// It is what the opening has shown. Should a seek show that it is otherwise, this changes
+    /// ([`Snapshot::info`](crate::Snapshot::info)).
     pub seeking: Seeking,
 }
 
@@ -195,11 +198,15 @@ pub struct Landing {
 /// What to make of a damaged media is the reader's own affair. It gives what it can read, one frame after the other, and
 /// does not have to account for what is missing.
 pub trait AudioReader: Send {
-    /// What the media is.
+    /// What the media is, for all that is known by now. Of this only [`seeking`](MediaInfo::seeking) may change after a seek.
     fn info(&self) -> &MediaInfo;
 
     /// Makes the next block begin exactly at `frame`, and returns that. If the media ends before it there is no next block,
     /// and what is returned is the number of its frames: that may be the first time anyone learns it.
+    ///
+    /// Where that frame is may be concluded from what the media says, and from how such media are made. A reader sees whether that
+    /// holds as far as it can without reading everything before a target that is far away, which would make every seek slow where
+    /// the bytes come from afar. So in exceptional media it can be another frame, and nobody knows. In all others it is not.
     ///
     /// The frames are to be the same as if everything before had been decoded: whatever a decoder needs to settle
     /// happens here and is not heard.

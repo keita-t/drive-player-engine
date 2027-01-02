@@ -73,7 +73,7 @@ flowchart TB
 位置が途中で直されることがあるので、ときどき読み直す。
 
 曲が開けると、その形式、長さ、離れた位置へ移動するときに[読む量](media.md#seek-で読む量)などが `MediaInfo` として分かる。`Event::Opened` で通知し、
-その後は `Snapshot::info` からも読める。
+その後は `Snapshot::info` からも読める。seek で、読む量が思っていたものと違うと分かったときは、`Snapshot::info` の方が新しい。
 
 ## 持たないもの
 

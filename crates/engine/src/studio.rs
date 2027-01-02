@@ -72,6 +72,8 @@ pub(crate) struct TestMedia {
     /// Where something is can only be estimated, unless it was read already or is within the first [`CLOSE`] frames, and it is
     /// this many frames further on than that.
     pub misled: Option<i64>,
+    /// Every seek reads everything, and nobody knows before the first one.
+    pub is_mistaken: bool,
 }
 
 /// So much is read at once at the beginning of a media.
@@ -89,6 +91,7 @@ impl TestMedia {
             stuck_at: None,
             stumbles: false,
             misled: None,
+            is_mistaken: false,
         }
     }
 
@@ -224,6 +227,9 @@ impl AudioReader for TestReader {
         }
         self.awaited.lock().unwrap().retain(|(_, bytes)| !Arc::ptr_eq(bytes, &self.bytes));
         self.at = frame.min(self.media.frames);
+        if self.media.is_mistaken {
+            self.info.seeking = Seeking::ReadThrough { estimate: None };
+        }
         self.is_estimated = false;
         self.lost = false;
         Ok(self.at)

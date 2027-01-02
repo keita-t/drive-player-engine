@@ -260,6 +260,8 @@ impl FfmpegReader {
             Aim::Exact => self.input.seek(timestamp).map(|()| false)?,
             Aim::Near => self.input.seek_near(timestamp)?,
         };
+        // Some of what the answer rests on is only seen now.
+        self.info.seeking = seeking(&self.input);
         self.held_back = self.last.filter(|_| self.input.is_within_estimate()).map(|(_, padding)| padding);
         self.decoder.flush(&self.input)?;
 

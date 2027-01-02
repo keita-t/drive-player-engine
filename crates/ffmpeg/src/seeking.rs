@@ -572,6 +572,25 @@ mod tests {
         assert_eq!((stated(&bytes), measured(&bytes, 0.03)), (Seeking::Direct, Seeking::Direct));
     }
 
+    /// This is what a seek is allowed to get wrong: nothing but reading all of it would tell.
+    #[test]
+    fn where_nothing_is_stated_others_that_add_up_go_unnoticed_between_the_checks() {
+        let plain = packet_at_48_khz(0xa4, 480);
+        let sound = [vec![plain.clone(); 1_100], vec![packet_at_48_khz(0x54, 240); 120], vec![plain; 840]].concat();
+        let bytes = sound.concat();
+        let all = packets(&bytes);
+        // Before them nothing is wrong, and after them it is off by as many packets as there are more. It is read to the end.
+        for (target, off) in [(900, 0), (1_300, 60), (1_900, 60)] {
+            let mut input = begun(&Watched::new(&bytes));
+            input.seek(all[target].timestamp).unwrap();
+            let found = next(&mut input).unwrap();
+            assert_eq!(found.position, all[target + off].position);
+            assert_eq!(found.timestamp, all[target].timestamp);
+            let rest = std::iter::from_fn(|| next(&mut input)).count();
+            assert_eq!(rest, all.len() - target - off - 1);
+        }
+    }
+
     #[test]
     fn packets_of_the_same_size_can_be_of_another_length() {
         let (_, mut sound) = bare("bare.eac3", None, 2_000);
@@ -1001,6 +1020,25 @@ mod tests {
         let target = &left[530];
         assert!(!input.seek_near(target.timestamp).unwrap());
         assert_eq!(next(&mut input).unwrap().position, target.position);
+    }
+
+    #[test]
+    fn what_a_seek_shows_is_told_from_then_on() {
+        let seeking_after = |bytes: &[u8], frame: u64| {
+            let mut reader = FfmpegOpener.open(Watched::new(bytes), bytes.len() as u64).unwrap();
+            let before = reader.info().seeking;
+            reader.seek(frame).unwrap();
+            (before, reader.info().seeking)
+        };
+        // The first packets have the same size, and others do not.
+        let (_, sound) = bare("bare.ac3", None, 600);
+        let other = all_bare().into_iter().find(|(file, ..)| *file == "bare.ac3").unwrap().2;
+        let mixed = [sound[..300].concat(), other, sound[300..].concat()].concat();
+        assert_eq!(seeking_after(&mixed, 500 * 1_536), (Seeking::Direct, READ_THROUGH));
+        assert_eq!(seeking_after(&sound.concat(), 500 * 1_536), (Seeking::Direct, Seeking::Direct));
+        // FFmpeg finds an index only when it looks for one.
+        let hidden = Matroska { listed: Listed::List, ..Matroska::default() }.bytes();
+        assert_eq!(seeking_after(&hidden, 48_000 * 200), (READ_THROUGH, Seeking::Direct));
     }
 
     #[test]
