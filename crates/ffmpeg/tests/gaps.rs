@@ -458,7 +458,7 @@ fn all_on_one_page_begins_at_its_beginning() {
         let all = read_all(&mut *reader(&bytes)).unwrap();
         assert!(all.len() >= sound.len() && all[..sound.len()] == sound, "{file} without an end");
         // It can also begin later, by which it cannot be told how much is too much.
-        for later in [1, 1_000, 10_000] {
+        for later in [1, 1_000, 10_000, 4_000 * 48_000] {
             let bytes = retimed(on_pages(1, file), |_, old| old + later);
             let (heard, case) = (heard(&bytes, file), format!("{file} from {later}"));
             assert_eq!(reader(&bytes).info().length, Length::Exact(heard.len() as u64 / 2), "{case}");
