@@ -23,6 +23,9 @@ const FEW: u64 = 4;
 /// By how many packets what a media states can be fewer than it has: an encoder's delay and padding are not counted.
 const UNCOUNTED: u64 = 4;
 
+/// The largest packet of an MP3 file, one of which can hold a tag right before the first one with sound.
+const LONGEST_TAG: u64 = 1_441;
+
 /// The longest beginning of a packet that is compared.
 const LONGEST_MASK: usize = 5;
 
@@ -65,6 +68,18 @@ fn size_bits(codec: &str) -> Option<(&'static [u8], u64)> {
     })
 }
 
+/// Whether the packet that ends with `bytes` holds a tag saying that others are of any size. Encoders give it one name for those, and
+/// another one if all are of one size.
+fn says_they_differ(bytes: &[u8]) -> bool {
+    // By the version and the number of channels it is this far from where the packet begins, or always the same for the other kind.
+    let places: [(&[u8], &[usize]); 2] = [(b"Xing", &[36, 21, 13]), (b"VBRI", &[36])];
+    places.iter().any(|(name, distances)| {
+        let begins = |place: usize| matches!(bytes.get(place..), Some([0xff, second, ..]) if second & 0xe0 == 0xe0);
+        let mut tags = bytes.windows(4).enumerate().filter(|(_, tag)| tag == name);
+        tags.any(|(place, _)| distances.iter().any(|distance| place.checked_sub(*distance).is_some_and(begins)))
+    })
+}
+
 impl Steady {
     /// Looks at the beginning of `input`, of which the `first` packet was just read, for whether its packets seem to be of one size.
     /// Nothing that FFmpeg has not read already is read for it, as far as possible.
@@ -76,6 +91,9 @@ impl Steady {
         let (Some((mask, padding)), Ok(place)) = (size_bits(&input.codec()), u64::try_from(first.pos)) else {
             return Ok(None);
         };
+        if says_they_differ(&input.kept_before(place, LONGEST_TAG).1) {
+            return Ok(None);
+        }
         // SAFETY: an open stream has codec parameters.
         let parameters = unsafe { &*input.stream().codecpar };
         let (unit, sample_rate, bit_rate) = (input.stream().time_base, parameters.sample_rate, parameters.bit_rate);

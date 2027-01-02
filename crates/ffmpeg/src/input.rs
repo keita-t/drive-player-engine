@@ -122,6 +122,21 @@ impl Opening {
         Ok(read)
     }
 
+    /// Up to `most` of the bytes right before `position`, as far as they were kept, and where they begin.
+    fn before(&self, position: u64, most: u64) -> (u64, Vec<u8>) {
+        let (mut from, mut bytes) = (position, Vec::new());
+        while let Some((start, stretch)) = self
+            .stretches
+            .iter()
+            .find(|(start, stretch)| position - from < most && *start < from && from <= start + stretch.len() as u64)
+        {
+            let begin = position.saturating_sub(most).max(*start);
+            bytes.splice(..0, stretch[(begin - start) as usize..(from - start) as usize].iter().copied());
+            from = begin;
+        }
+        (from, bytes)
+    }
+
     fn keep(&mut self, position: u64, read: &[u8]) {
         match self.stretches.last_mut() {
             Some((start, stretch))
@@ -208,11 +223,15 @@ impl Input {
         let mut input = Self::open_with(bytes, size, |context| context.probesize = 2 * 1024)?;
         input.near = 0;
         // SAFETY: the context is open, and FFmpeg uses it only during the calls to it.
-        unsafe {
-            (*input.io).direct = 1;
-            (*input.cursor).opening = Opening { stretches: Vec::new(), is_over: true };
-        }
+        unsafe { (*input.io).direct = 1 };
         Ok(input)
+    }
+
+    /// Gives up all that was read so far.
+    #[cfg(test)]
+    pub fn forget_opening(&mut self) {
+        // SAFETY: as above.
+        unsafe { (*self.cursor).opening = Opening { stretches: Vec::new(), is_over: true } };
     }
 
     fn open_with(
@@ -449,6 +468,13 @@ impl Input {
         self.steady.is_some()
     }
 
+    /// Up to `most` of the bytes right before `place`, as far as they are still there from opening the media, and where they begin.
+    /// Nothing is read for this.
+    pub fn kept_before(&self, place: u64, most: u64) -> (u64, Vec<u8>) {
+        // SAFETY: as in `size`.
+        unsafe { (*self.cursor).opening.before(place, most) }
+    }
+
     /// How many bytes there are in all.
     pub fn size(&self) -> u64 {
         // SAFETY: the cursor lives as long as `self`, and FFmpeg uses it only during the calls to it.
@@ -636,6 +662,19 @@ mod tests {
         assert_eq!(opening.stretches.len(), KEPT);
         read(&mut opening, 20 * size);
         assert!(opening.stretches.is_empty());
+    }
+
+    #[test]
+    fn what_was_kept_is_found_backwards_from_where_it_ends() {
+        let stretches =
+            vec![(0, vec![9; 10]), (100, (100..110).collect()), (110, (110..130).collect()), (140, vec![7; 5])];
+        let opening = Opening { stretches, is_over: false };
+        assert_eq!(opening.before(128, 5), (123, (123..128).collect()));
+        // Over from one to the other, and up to where nothing was kept.
+        assert_eq!(opening.before(115, 10), (105, (105..115).collect()));
+        assert_eq!(opening.before(130, 100), (100, (100..130).collect()));
+        assert_eq!(opening.before(4, 100), (0, vec![9; 4]));
+        assert_eq!((opening.before(140, 10), opening.before(0, 10)), ((140, vec![]), (0, vec![])));
     }
 
     #[test]
