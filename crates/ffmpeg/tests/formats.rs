@@ -283,28 +283,31 @@ fn a_chain_of_recordings_is_one_media() {
 
 /// Where a recording has less sound than it says, the next one follows all the same.
 #[test]
-fn a_damaged_recording_is_followed_by_the_next_one() {
-    let mut damaged = file("ogg-flac-a.oga");
-    // All of the page before the last one, and none of what says how long it is.
-    let mut places = vec![0];
-    change_pages(damaged.clone(), |_, page| places.push(places.last().unwrap() + page.len()));
-    damaged[places[places.len() - 3] + 100..places[places.len() - 2]].fill(0);
-    let bytes = [with_stream(&file("ogg-flac-b.oga"), 1), damaged, with_stream(&file("ogg-flac-long.oga"), 3)].concat();
+fn a_recording_can_be_shorter_than_it_says() {
+    const MISSING: usize = 3_000;
+    let (first, last) = (file("ogg-flac-b.oga"), file("ogg-flac-long.oga"));
+    let short = change_pages(file("ogg-flac-a.oga"), |_, page| {
+        let time: &mut [u8; 8] = (&mut page[6..14]).try_into().unwrap();
+        if u64::from_le_bytes(*time) == 30_011 {
+            *time = (30_011 + MISSING as u64).to_le_bytes();
+        }
+    });
+    let bytes = chain(&[first, short, last]);
     let mut reader = from_bytes(&bytes).unwrap();
     let all = read_all(&mut *reader).unwrap();
-    let (end, next) = (all.len() / 2, 22_222 + 30_011);
-    let missing = next + 177_634 - end;
-    assert!(missing > 4_096, "{missing}");
+    let (seam, end) = (22_222 + 30_011, all.len() / 2);
+    assert_eq!(end, seam + 177_634);
     // The numbers are those that the frames had when they were played.
-    for target in [end - 1_000, next - missing - 1, next - missing, next, 100, 22_222, end] {
+    for target in [end - 1_000, seam - 1, seam, seam + MISSING, 100, 22_222, end] {
         assert_eq!(reader.seek(target as u64).unwrap() as usize, target);
         assert!(read_all(&mut *reader).unwrap() == all[2 * target..], "from {target}");
     }
-    // Before anybody knows that something is missing it leads to where that is, and what comes then is the next recording.
-    let mut reader = from_bytes(&bytes).unwrap();
-    assert_eq!(reader.seek(next as u64 - 10).unwrap() as usize, next - 10);
-    let rest = read_all(&mut *reader).unwrap();
-    assert!(rest == all[all.len() - rest.len()..] && rest.len() / 2 > 177_634 - missing);
+    // Before anybody knows that something is missing, the next recording is where that would be.
+    for target in [seam + 1, seam + MISSING - 1] {
+        let mut reader = from_bytes(&bytes).unwrap();
+        assert_eq!(reader.seek(target as u64).unwrap() as usize, target);
+        assert!(read_all(&mut *reader).unwrap() == all[2 * target..], "from {target}, which is not there");
+    }
 }
 
 /// The sound of a film has pictures beside it, which are no recording of their own.
