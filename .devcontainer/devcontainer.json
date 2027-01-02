@@ -2,14 +2,22 @@
     "name": "drive-player-engine",
     "build": { "dockerfile": "Dockerfile" },
 
-    // What is built, and FFmpeg, outlive the container (Dockerfile).
-    "mounts": ["source=drive-player-engine-build-${devcontainerId},target=/home/vscode/build,type=volume"],
+    // What is built, and FFmpeg, outlive the container (Dockerfile). So do the login, the settings and the memory of Claude
+    // Code.
+    "mounts": [
+        "source=drive-player-engine-build-${devcontainerId},target=/home/vscode/build,type=volume",
+        "source=drive-player-engine-claude-${devcontainerId},target=/home/vscode/.claude,type=volume"
+    ],
     "postCreateCommand": "third-party/ffmpeg/build.sh && cargo fetch --locked",
 
     // The sound server of a Linux desktop (PulseAudio, or PipeWire in its place), for `dpe play`. Where there is none the
     // directory is empty, and only that command does not work.
     "runArgs": ["--volume", "${localEnv:XDG_RUNTIME_DIR:/tmp}/pulse:/run/pulse"],
-    "containerEnv": { "PULSE_SERVER": "unix:/run/pulse/native" },
+    "containerEnv": {
+        "PULSE_SERVER": "unix:/run/pulse/native",
+        // Without this, Claude Code keeps a part of its state in a file beside that directory, which would be lost.
+        "CLAUDE_CONFIG_DIR": "/home/vscode/.claude"
+    },
 
     "customizations": {
         "vscode": {

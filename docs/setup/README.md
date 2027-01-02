@@ -11,12 +11,15 @@ Docker と、VS Code の拡張 [Dev Containers](https://marketplace.visualstudio
   [FFmpeg の版を上げる](#ffmpeg-の版を上げる)）。
 - **ビルドの結果は作業ツリーに置かない。** FFmpeg と cargo の出力は、コンテナの `/home/vscode/build` に付けた Docker のボリュームに入る。
   コンテナを作り直しても残る。作業ツリーに `.local_build/` と `target/` は作られず、コンテナの外でビルドした結果と混ざることもない。
+- **Claude Code の設定は残る。** コンテナの中で使う Claude Code のログイン、設定、メモリー、会話の履歴も、別のボリュームに入り、コンテナを作り直しても
+  残る。ホストの `~/.claude` とは共有しない。使わなければ、空のままである。
 - **音は外へ流す。** Linux のデスクトップでは、`dpe play` の音が PulseAudio（または PipeWire）へ流れる。ほかの環境では鳴らない。`render` は
   どこでも使える。
 
 Android 向けのビルドは含まない。[結合層](https://github.com/keita-t/drive-player-engine-android)が、Android SDK とともに行う。
 
-ボリュームを消すと、FFmpeg を含めて最初からビルドし直す。名前は `drive-player-engine-build-` で始まる。
+ボリュームの名前は、ビルドの結果が `drive-player-engine-build-`、Claude Code の設定が `drive-player-engine-claude-` で始まる。前者を消すと、FFmpeg を含めて
+最初からビルドし直す。後者を消すと、ログインからやり直す。
 
 ## コンテナを使わない場合に必要なもの
 
