@@ -560,6 +560,10 @@ fn a_few_pages_tell_as_much() {
             }
         }
     }
+    // How much of the last page is padding is only known when that is done: here it would also go on from the wrong first page.
+    let bytes = retimed(on_pages(3, "vorbis-a.ogg"), |page, old| old + [500, 31, 0][page - 2]);
+    let sound = |bytes: &[u8]| read_all(&mut *reader(bytes)).unwrap();
+    assert!(sound(&bytes) == sound(&fixture("vorbis-a.ogg")));
 }
 
 /// Where timestamps are rather wrong than right, what there is follows each other.
