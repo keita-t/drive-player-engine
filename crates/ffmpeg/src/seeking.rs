@@ -18,7 +18,6 @@ pub(crate) fn seeking(input: &Input) -> Seeking {
             }
         }
         _ if input.is_steady() => Seeking::Direct,
-        _ if input.is_chained() => Seeking::ReadThrough { estimate: None },
         // A seek table of FLAC makes no difference: FFmpeg uses it only for seeks that do not have to be exact.
         "ogg" | "flac" => Seeking::Search,
         "wav" if !matches!(input.codec().as_str(), "mp2" | "mp3" | "ac3" | "dts") => Seeking::Direct,
@@ -1237,14 +1236,17 @@ mod tests {
         assert_eq!(seeking(&input), Seeking::Direct);
     }
 
-    /// Whether an Ogg file holds several recordings is seen from what FFmpeg reads in any case.
+    /// Whether an Ogg file holds several recordings is seen from what FFmpeg reads in any case, however little comes at once.
     #[test]
     fn nothing_more_is_read_to_recognize_a_chain() {
         let bytes = fixture("ogg-flac-long.oga");
-        let (size, watched) = (bytes.len() as u64, Watched::new(&bytes));
-        let input = Input::open(watched.clone(), size).unwrap();
-        assert!(!input.is_chained());
-        assert_eq!(*watched.read.lock().unwrap(), [(0, 65_536), (size - 65_307, size)]);
+        // What it is without looking for that.
+        for (most, expected) in [(1_000, 107_307), (4_096, 110_363), (20_000, 125_307), (usize::MAX, 130_843)] {
+            let watched = Arc::new(Watched { bytes: bytes.clone(), most, read: Mutex::default() });
+            Input::open(watched.clone(), bytes.len() as u64).unwrap();
+            let read: u64 = watched.read.lock().unwrap().iter().map(|(start, end)| end - start).sum();
+            assert_eq!(read, expected, "if no more than {most} come at once");
+        }
     }
 
     #[test]

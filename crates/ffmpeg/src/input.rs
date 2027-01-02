@@ -16,7 +16,8 @@ use ffmpeg_sys::*;
 use crate::{
     contents::{Contents, ENOUGH_FOR_A_PACKET, LONGEST_TAG, find_packet},
     error::{check, message},
-    matroska, ogg,
+    matroska,
+    ogg::{self, Page},
     steady::Steady,
 };
 
@@ -221,12 +222,12 @@ pub(crate) struct Input {
     /// Owned; FFmpeg has a copy of this pointer.
     cursor: *mut Cursor,
     stream: usize,
-    /// Whether it is several recordings, one after the other, each with timestamps of its own.
+    /// Whether it is an Ogg file with several recordings.
     is_chained: bool,
     /// Where the page is that the last packet of an Ogg file was on, as long as FFmpeg fills in the time of the others on it.
     page: Option<i64>,
-    /// When the first page with sound ends in an Ogg file, and how many packets end on it.
-    first_page: Option<(i64, usize)>,
+    /// The first page with sound in an Ogg file.
+    first_page: Option<Page>,
     /// The timestamp of the stream's first packet, once it was read.
     beginning: Option<i64>,
     /// How that packet begins, and how long it is.
@@ -329,10 +330,7 @@ impl Input {
             }
             if input.is_ogg() {
                 input.page = Some(-1);
-                // FFmpeg has just read both ends, and so this reads nothing more.
-                let beginning = input.look_at(0..size.min(READ_SIZE as u64))?;
-                let end = input.look_at(size.saturating_sub(ogg::LARGEST_PAGE)..size)?;
-                input.is_chained = ogg::is_chained(&beginning, &end);
+                input.is_chained = input.ends_with_another_recording()?;
             }
             let described = avformat_find_stream_info(input.context, ptr::null_mut());
             check(described).map_err(|code| input.failure_or(|| MediaError::Corrupt(message(code))))?;
@@ -348,6 +346,22 @@ impl Input {
             }
             Ok(input)
         }
+    }
+
+    /// Whether an Ogg file ends with another recording than it begins with. All streams of a recording begin before anything else of it.
+    /// So another one at the end belongs to another recording.
+    ///
+    /// FFmpeg has just read both ends. What is looked at here is among that, so that nothing more is read.
+    fn ends_with_another_recording(&mut self) -> Result<bool, MediaError> {
+        let (mut streams, mut at, size) = (Vec::new(), 0, self.size());
+        while let header = self.look_at(at..size.min(at + ogg::LARGEST_HEADER))?
+            && let Some(page) = Page::parse(&header, at).filter(|page| page.begins_stream)
+        {
+            streams.push(page.stream);
+            at = page.end.min(size);
+        }
+        let end = self.look_at(size.saturating_sub(ogg::LARGEST_PAGE)..size)?;
+        Ok(!streams.is_empty() && ogg::last_page(&end).is_some_and(|last| !streams.contains(&last.stream)))
     }
 
     /// Chooses the stream to play and has the demuxer leave out all others.
@@ -396,8 +410,7 @@ impl Input {
         self.container() == "ogg"
     }
 
-    /// Whether it is several recordings, one after the other. Then a seek goes back to the beginning, from where everything up to
-    /// the target has to be read.
+    /// Whether it is an Ogg file with several recordings, one after the other. Only the first one is what this says it is.
     pub fn is_chained(&self) -> bool {
         self.is_chained
     }
@@ -578,7 +591,7 @@ impl Input {
     fn look_around(&mut self, first: &AVPacket) -> Result<(), MediaError> {
         self.steady = Steady::measure(self, first)?;
         if let (true, Ok(place)) = (self.is_ogg(), u64::try_from(first.pos)) {
-            self.first_page = ogg::end_of_page(&self.look_at(place..place + ogg::LARGEST_HEADER)?);
+            self.first_page = Page::parse(&self.look_at(place..place + ogg::LARGEST_HEADER)?, place);
         }
         let states_length = self.format().duration_estimation_method == AVFMT_DURATION_FROM_STREAM;
         let (Ok(place), false) = (u64::try_from(first.pos), first.data.is_null()) else { return Ok(()) };
@@ -594,8 +607,8 @@ impl Input {
         Ok(())
     }
 
-    /// The timestamp at which the first page with sound ends in an Ogg file, and how many packets end on it.
-    pub fn first_page(&self) -> Option<(i64, usize)> {
+    /// The first page with sound in an Ogg file. But for Opus, its time is a timestamp.
+    pub fn first_page(&self) -> Option<Page> {
         self.first_page
     }
 
@@ -689,10 +702,7 @@ impl Input {
         }
         // FFmpeg's demuxer for CAF goes back to the first frame that is heard, and not to the encoder's delay before it, without
         // which that frame does not come out right. The one for Matroska goes there, but has the delay cut off only once.
-        let is_before_the_first = self.container() == "caf" && timestamp < 0;
-        let is_the_first = self.is_matroska() && timestamp == beginning;
-        // Nor does a timestamp tell which of several recordings it is in.
-        if is_before_the_first || is_the_first || self.is_chained {
+        if self.container() == "caf" && timestamp < 0 || self.is_matroska() && timestamp == beginning {
             // SAFETY: the cursor lives as long as `self`, and FFmpeg uses it only during the calls to it.
             let (bytes, size) = unsafe { ((*self.cursor).bytes.clone(), (*self.cursor).size) };
             let mut again = Self::open(bytes, size)?;

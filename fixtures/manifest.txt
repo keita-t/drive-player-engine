@@ -28,6 +28,7 @@ opus-long.opus  48000  2  0  193234  0  0  exact  lossy
 ogg-flac-long.oga  44100  2  0  177634  0  0  exact  exact
 mkvmerge-vorbis-long.mka  44100  2  0  177634  0  94  estimated  lossy
 vorbis-low.ogg  44100  2  0  30011  0  0  exact  lossy
+ogg-flac-s24.oga  44100  2  0  30011  0  0  exact  exact
 caf-alac.caf  44100  2  0  30011  0  0  exact  exact
 caf-opus.caf  48000  2  0  32687  0  0  exact  lossy
 mka-aac.mka  44100  2  0  30011  0  0  estimated  lossy

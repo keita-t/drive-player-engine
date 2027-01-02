@@ -250,6 +250,17 @@ fn what_was_before_the_beginning_is_no_gap() {
             assert!(heard(&bytes, &case) == read_all(&mut *reader(&fixture(file))).unwrap(), "{case}");
         }
     }
+    // Nor is what an encoder put before the sound, however long it is. Opus counts that in.
+    const MORE: usize = 5_000 - 312;
+    let bytes = change_pages(fixture("opus-long.opus"), |number, page| {
+        if number == 0 {
+            let at = page.windows(8).position(|bytes| bytes == b"OpusHead").unwrap() + 10;
+            page[at..][..2].copy_from_slice(&5_000_u16.to_le_bytes());
+        }
+    });
+    let sound = read_all(&mut *reader(&fixture("opus-long.opus"))).unwrap();
+    assert_eq!(reader(&bytes).info().length, Length::Exact((sound.len() / 2 - MORE) as u64));
+    assert!(heard(&bytes, "a long delay") == sound[2 * MORE..]);
 }
 
 /// Where timestamps are rather wrong than right, what there is follows each other.

@@ -27,15 +27,14 @@ impl FfmpegReader {
     /// A recording of a broadcast can begin anywhere in it, and its timestamps are those of the broadcast. But for Opus, FFmpeg does
     /// not notice, and takes what was before for a part of the media.
     pub(super) fn find_beginning(&mut self, first: i64) -> Result<(), MediaError> {
-        let Some((end, packets)) = self.input.first_page() else { return Ok(()) };
-        if self.input.is_chained() || self.info.codec == "opus" {
+        let Some(page) = self.input.first_page().filter(|page| page.packets > 0 && self.info.codec != "opus") else {
             return Ok(());
-        }
+        };
         // Nothing comes out of the first packet of Vorbis.
-        let blocks = packets - usize::from(self.info.codec == "vorbis");
+        let blocks = page.packets - usize::from(self.info.codec == "vorbis");
         while self.following.len() < blocks && self.look_further()? {}
         let frames: i64 = self.following.iter().take(blocks).map(|(block, _)| self.frames(block)).sum();
-        let before = self.numbering.frame_at(end).unwrap_or(0) - frames - first;
+        let before = self.numbering.frame_at(page.time).unwrap_or(0) - frames - first;
         if before >= self.noticeable() {
             self.numbering.begin_at(before);
             if let Length::Exact(length) = &mut self.info.length {
@@ -59,10 +58,6 @@ impl FfmpegReader {
 
     /// The silence before the block that follows, if its timestamp says that time went by since the one before.
     pub(super) fn silence_before_next(&mut self) -> Result<Option<Silence>, MediaError> {
-        if self.input.is_chained() {
-            // The timestamps of each recording begin anew.
-            return Ok(None);
-        }
         if self.input.is_ogg() {
             return self.silence_before_page();
         }
