@@ -24,14 +24,17 @@ impl FfmpegReader {
         };
         self.page = Some(page.at);
         let begin = match self.numbering.frame_at(self.following[index].1) {
-            None if self.input.is_padded(page) => {
+            None if page.ends_stream => {
                 self.decode_rest()?;
-                self.date_padded(index, page)
+                self.date_last_page(index, page)
             }
             begin => begin,
         };
         let (_, later) = self.first_page.filter(|(place, _)| *place == page.at).unwrap_or_default();
-        self.following[index].1 = begin.map_or(AV_NOPTS_VALUE, |begin| self.numbering.timestamp_of(begin + later));
+        // All of it can have been padding.
+        if let Some((_, timestamp)) = self.following.get_mut(index) {
+            *timestamp = begin.map_or(AV_NOPTS_VALUE, |begin| self.numbering.timestamp_of(begin + later));
+        }
         Ok(())
     }
 
@@ -49,30 +52,41 @@ impl FfmpegReader {
 
     /// Finds out when the last page begins, if it can. The first block of it is the one at `index`. What goes on for longer than the page
     /// says was only put there by the encoder. It is dropped as soon as it is known where the file begins.
-    fn date_padded(&mut self, index: usize, page: Page) -> Option<i64> {
+    fn date_last_page(&mut self, index: usize, page: Page) -> Option<i64> {
         let end = self.numbering.frame_at(self.input.end_of_page(page)?)?;
         let frames = self.frames_in(index..self.following.len());
         let last = self.frames_in(self.following.len() - 1..self.following.len());
-        // That is if nothing of it is only padding.
-        let begin = end - frames;
+        let is_first = index == 0 && self.counted == Some(self.beginning);
+        // How much padding there usually is, and how much there can be. An encoder fills up the last packet with it, for which FLAC has no
+        // need. Only Opus allows for more than that. But a file that is nothing else says something wrong.
+        let (usual, most) = match &*self.info.codec {
+            "flac" => (0, last - 1),
+            "opus" => (last, frames),
+            _ => (last, last),
+        };
+        let most = most.min(frames - i64::from(is_first));
 
+        // That is if nothing of it is padding.
+        let begin = end - frames;
         let expected = self.ends_before(index);
         let padding = |expected: &i64| expected - begin;
-        // An encoder needs no more than a part of the last packet for it. But there can be more.
-        let usual = expected.iter().copied().find(|expected| (0..last).contains(&padding(expected)));
-        let unusual = || expected.iter().copied().filter(|expected| (0..frames).contains(&padding(expected))).min();
+        let likely = expected.iter().copied().find(|expected| (0..=usual).contains(&padding(expected)));
+        let possible = || expected.iter().copied().filter(|expected| (0..=most).contains(&padding(expected))).min();
         let nearest = || expected.iter().copied().min_by_key(|expected| padding(expected).abs());
-        let expected = usual.or_else(unusual).or_else(nearest)?;
+        let expected = likely.or_else(possible).or_else(nearest)?;
 
         // Or there is a gap. It looks shorter than it is, by as much padding as there is. The very first page can begin anywhere.
-        let is_first = index == 0 && !self.supposed.is_empty();
-        if begin - expected >= if is_first { 1 } else { self.noticeable() / 4 + 1 } {
+        let (least, longest) = match usual {
+            _ if is_first => (1, i64::MAX),
+            0 => (self.noticeable(), self.longest_gap()),
+            _ => (self.noticeable() / 4 + 1, self.longest_gap()),
+        };
+        if (least..=longest).contains(&(begin - expected)) {
             self.after_gap = Some(begin);
             return Some(begin);
         }
-        // It cannot end before it begins.
-        if end > expected && self.supposed.is_empty() {
-            self.drop_last(expected + frames - end);
+        if (1..=most).contains(&(expected - begin)) && self.supposed.is_empty() {
+            self.drop_last(expected - begin);
         }
         Some(expected)
     }
@@ -96,7 +110,7 @@ impl FfmpegReader {
     }
 
     fn drop_last(&mut self, frames: i64) {
-        let mut surplus = frames.max(0) as usize * self.info.speakers.len();
+        let mut surplus = frames as usize * self.info.speakers.len();
         while let Some((block, _)) = self.following.back_mut().filter(|_| surplus > 0) {
             let dropped = surplus.min(block.samples.len());
             block.samples.truncate(block.samples.len() - dropped);
@@ -136,11 +150,12 @@ impl FfmpegReader {
         // Only now it is certain how much of the last page is heard, if that is among these. Each of them has a timestamp on its first
         // block.
         let index = self.following.iter().rposition(|(_, timestamp)| *timestamp != AV_NOPTS_VALUE);
-        let page = self.input.page().filter(|page| self.input.is_padded(*page));
+        let page = self.input.page().filter(|page| page.ends_stream);
         if let (Some(index), Some(page)) = (index, page)
-            && let Some(begin) = self.date_padded(index, page)
+            && let Some(begin) = self.date_last_page(index, page)
+            && let Some((_, timestamp)) = self.following.get_mut(index)
         {
-            self.following[index].1 = self.numbering.timestamp_of(begin);
+            *timestamp = self.numbering.timestamp_of(begin);
         }
         Ok(())
     }

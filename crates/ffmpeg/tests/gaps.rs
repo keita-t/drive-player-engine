@@ -5,7 +5,7 @@ mod common;
 use std::{fs, sync::Arc};
 
 use common::{BrokenOff, beside_pictures, change_pages, largest_difference, open, read_all, straddle};
-use drive_player_engine::{AudioReader, Length};
+use drive_player_engine::{AudioReader, Length, PcmBlock};
 
 /// Files with the sound of a fixture, and a gap.
 struct Gap {
@@ -468,24 +468,63 @@ fn all_on_one_page_begins_at_its_beginning() {
     }
 }
 
-/// What an encoder puts behind the sound can be more than a packet. The last page tells by saying that it ends before.
+/// What an encoder puts behind the sound fills up the last packet. The last page tells by saying that it ends before.
 #[test]
 fn what_is_too_much_on_the_last_page_is_not_heard() {
-    for (file, much) in
-        [("opus-a.opus", 2_500), ("vorbis-a.ogg", 2_500), ("opus-long.opus", 1_000), ("vorbis-long.ogg", 1)]
-    {
-        let sound = read_all(&mut *reader(&fixture(file))).unwrap();
-        let bytes = change_pages(fixture(file), |_, page| {
-            if page[5] & 4 != 0 {
-                let time: &mut [u8; 8] = (&mut page[6..14]).try_into().unwrap();
-                *time = (u64::from_le_bytes(*time) - much).to_le_bytes();
-            }
-        });
+    for (file, much) in [
+        ("opus-a.opus", 300),
+        // Only for Opus there can be more of it than a packet.
+        ("opus-a.opus", 2_500),
+        ("opus-long.opus", 1_000),
+        ("vorbis-a.ogg", 700),
+        ("vorbis-long.ogg", 1),
+        // That of FLAC can be shorter, but it had the same rule as Vorbis at first.
+        ("ogg-flac-a.oga", 700),
+        ("ogg-flac-long.oga", 1),
+    ] {
+        let (sound, bytes) = (read_all(&mut *reader(&fixture(file))).unwrap(), ending(file, -much));
         for (bytes, case) in both(&bytes, &format!("{much} of {file}")) {
-            assert_eq!(reader(&bytes).info().length, Length::Exact(sound.len() as u64 / 2 - much), "{case}");
-            assert!(heard(&bytes, &case) == sound[..sound.len() - 2 * much as usize], "{case}");
+            let frames = sound.len() - 2 * much as usize;
+            assert_eq!(reader(&bytes).info().length, Length::Exact(frames as u64 / 2), "{case}");
+            assert!(heard(&bytes, &case) == sound[..frames], "{case}");
         }
     }
+    // Otherwise it is the time that is wrong, and all is heard. So it is if it is far too late.
+    let hour = 3_601 * 48_000;
+    for (file, more) in [
+        ("vorbis-a.ogg", -2_500),
+        ("ogg-flac-a.oga", -1_339),
+        ("ogg-flac-a.oga", -5_000),
+        ("opus-a.opus", hour),
+        ("vorbis-a.ogg", hour),
+        ("ogg-flac-a.oga", hour),
+    ] {
+        let sound = read_all(&mut *reader(&fixture(file))).unwrap();
+        for (bytes, case) in both(&ending(file, more), &format!("{more} more at the end of {file}")) {
+            let mut reader = reader(&bytes);
+            let (mut block, mut heard) = (PcmBlock::default(), Vec::new());
+            while heard.len() < 2 * sound.len() && reader.read(&mut block).unwrap() {
+                heard.extend_from_slice(&block.samples);
+            }
+            // With the padding, of which there is less than a packet.
+            assert!(
+                (sound.len()..sound.len() + 2 * 1_024).contains(&heard.len()),
+                "{case}: {} frames",
+                heard.len() / 2
+            );
+            assert!(heard[..sound.len()] == sound, "{case}");
+        }
+    }
+}
+
+/// An Ogg file whose last page says that it ends so much later.
+fn ending(file: &str, later: i64) -> Vec<u8> {
+    change_pages(fixture(file), |_, page| {
+        if page[5] & 4 != 0 {
+            let time: &mut [u8; 8] = (&mut page[6..14]).try_into().unwrap();
+            *time = (i64::from_le_bytes(*time) + later).to_le_bytes();
+        }
+    })
 }
 
 /// Both of it at once: then the time of the last page is closer to where it would begin without the gap.
@@ -607,6 +646,19 @@ fn not_every_timestamp_is_believed() {
                 assert!(heard == expected, "{case}");
             }
         }
+    }
+    // More than an hour, which is not followed, and then a gap. Together that is still no silence of an hour.
+    for file in ["opus-a.opus", "vorbis-a.ogg", "ogg-flac-a.oga"] {
+        let (mut pages, mut frames) = (0, 0);
+        change_pages(fixture(file), |_, _| pages += 1);
+        let bytes = retimed(fixture(file), |page, old| {
+            old + if page < 3 { 0 } else { 3_601 * 48_000 } + if page < pages - 1 { 0 } else { 50_000 }
+        });
+        let (mut reader, mut block) = (reader(&bytes), PcmBlock::default());
+        while frames < 100_000 && reader.read(&mut block).unwrap() {
+            frames += block.samples.len() / 2;
+        }
+        assert!(frames < 100_000, "{file}: it goes on and on");
     }
     // Two pages in a row, and that is behind the end.
     let bytes = change_pages(fixture("ogg-flac-a.oga"), |number, bytes| {

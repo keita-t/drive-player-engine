@@ -631,8 +631,8 @@ impl Input {
     /// Reads what ends on the next page of an Ogg file, which FFmpeg has read as a whole by the first packet.
     ///
     /// FFmpeg concludes something else from the pages for each codec, and is not exact about how much an encoder put behind the sound.
-    /// So each packet is given the timestamp that it has if the last one ends when the page says. Where it is [padded](Self::is_padded) that is not
-    /// known.
+    /// So each packet is given the timestamp that it has if the last one ends when the page says. On the last page that is not known: the
+    /// sound can go on for longer.
     fn read_page(&mut self) -> Result<(), MediaError> {
         loop {
             let packet = Packet::new()?;
@@ -649,7 +649,7 @@ impl Input {
                 break;
             }
         }
-        let page = self.page.filter(|page| self.left == 0 && !self.is_padded(*page));
+        let page = self.page.filter(|page| self.left == 0 && !page.ends_stream);
         let Some(mut timestamp) = page.and_then(|page| self.end_of_page(page)) else { return Ok(()) };
         for packet in self.ahead.iter().rev() {
             // SAFETY: as above.
@@ -744,12 +744,6 @@ impl Input {
     /// The page of an Ogg file on which the last packet ended.
     pub fn page(&self) -> Option<Page> {
         self.page
-    }
-
-    /// Whether the sound on a page of an Ogg file can go on for longer than the page says. Only FLAC needs nothing to fill up its last
-    /// packet.
-    pub fn is_padded(&self, page: Page) -> bool {
-        page.ends_stream && self.codec() != "flac"
     }
 
     /// Whether another packet ends there.
