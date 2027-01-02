@@ -557,6 +557,44 @@ mod tests {
         [&[0xff, 0xfb, bit_rate, 0xc4][..], &vec![0; size - 4]].concat()
     }
 
+    /// Sixty smaller packets and as many larger ones that make up for them, far apart: how many there are and how large all are
+    /// together is the same as if there were none.
+    fn balanced() -> Vec<Vec<u8>> {
+        let [plain, small, large] =
+            [(0xa4, 480), (0x94, 384), (0xb4, 576)].map(|(rate, size)| packet_at_48_khz(rate, size));
+        [vec![plain.clone(); 600], vec![small; 60], vec![plain.clone(); 900], vec![large; 60], vec![plain; 380]]
+            .concat()
+    }
+
+    #[test]
+    fn a_media_that_says_its_packets_differ_is_believed() {
+        let bytes = counted_at_48_khz(&balanced());
+        let mut tagged = bytes.clone();
+        tagged[21..25].copy_from_slice(b"Xing");
+        // The other kind has its name further on, and the numbers of bytes and packets after a few others.
+        let mut other = bytes.clone();
+        let size = (bytes.len() as u32).to_be_bytes();
+        other[21..60].fill(0);
+        other[36..50].copy_from_slice(&[b"VBRI", &[0, 1, 0, 0, 0, 0][..], &size].concat());
+        other[50..54].copy_from_slice(&2_000_u32.to_be_bytes());
+        for bytes in [tagged, other] {
+            assert_eq!(stated(&bytes), READ_THROUGH);
+            leads_to_the_right_packets(&bytes);
+        }
+        // One that says they are all of one size, and is wrong, is believed as well, if their number and the size of all are right.
+        let (all, mut input) = (packets(&bytes), begun(&Watched::new(&bytes)));
+        assert_eq!(seeking(&input), Seeking::Direct);
+        input.seek(all[1_200].timestamp).unwrap();
+        // Sixty packets that are a fifth smaller are as large as 48 others.
+        assert_eq!(next(&mut input).unwrap().position, all[1_200 + 12].position);
+
+        // What is only called so is no tag: this is the name of a song.
+        let plain = counted_at_48_khz(&vec![packet_at_48_khz(0xa4, 480); 2_000]);
+        let name = b"ID3\x03\0\0\0\0\0\x0fTIT2\0\0\0\x05\0\0\0Xing";
+        assert_eq!(stated(&[&name[..], &plain].concat()), Seeking::Direct);
+        assert_eq!(stated(&[&name[..], &plain[480..]].concat()), Seeking::Direct);
+    }
+
     #[test]
     fn a_stated_number_of_packets_shows_that_others_add_up() {
         let plain = packet_at_48_khz(0xa4, 480);
