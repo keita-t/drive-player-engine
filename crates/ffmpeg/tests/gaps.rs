@@ -1,0 +1,307 @@
+//! Media in which time goes by without any sound, as where a recording was interrupted.
+
+mod common;
+
+use std::{fs, sync::Arc};
+
+use common::{BrokenOff, change_pages, largest_difference, open, read_all};
+use drive_player_engine::{AudioReader, Length};
+
+/// Files with the sound of a fixture, and a gap.
+struct Gap {
+    file: &'static str,
+    bytes: Vec<u8>,
+    /// The frame before which it is, and how long it is.
+    at: usize,
+    frames: usize,
+    /// How much longer or shorter it may be. Timestamps in milliseconds do not tell more.
+    tolerance: usize,
+}
+
+fn fixture(file: &str) -> Vec<u8> {
+    fs::read(common::directory().join(file)).unwrap()
+}
+
+fn reader(bytes: &[u8]) -> Box<dyn AudioReader> {
+    let readable = bytes.len() as u64;
+    open(Arc::new(BrokenOff { bytes: bytes.to_vec(), readable })).unwrap()
+}
+
+/// The places at which `pattern` begins.
+fn find(bytes: &[u8], pattern: &[u8]) -> Vec<usize> {
+    bytes.windows(pattern.len()).enumerate().filter(|(_, window)| *window == pattern).map(|(at, _)| at).collect()
+}
+
+/// Adds to the big-endian number in `bytes`.
+fn add(bytes: &mut [u8], more: u64) {
+    let sum = bytes.iter().fold(0, |sum, byte| sum << 8 | u64::from(*byte)) + more;
+    let size = bytes.len();
+    bytes.copy_from_slice(&sum.to_be_bytes()[8 - size..]);
+}
+
+/// Has a Matroska file say that it is so many milliseconds longer.
+fn lengthen_matroska(bytes: &mut [u8], milliseconds: u16) {
+    let at = find(bytes, &[0x44, 0x89, 0x88])[0] + 3;
+    let length = f64::from_be_bytes(bytes[at..][..8].try_into().unwrap()) + f64::from(milliseconds);
+    bytes[at..][..8].copy_from_slice(&length.to_be_bytes());
+}
+
+/// A Matroska file in whose only cluster the blocks from one on come later.
+fn in_a_cluster(from: usize, milliseconds: u16) -> Gap {
+    let (file, mut bytes) = ("mka-s16.mka", fixture("mka-s16.mka"));
+    lengthen_matroska(&mut bytes, milliseconds);
+    // A block is an identifier, its size in two bytes, the track, and a timestamp of two bytes.
+    for at in &find(&bytes, &[0xa3, 0x44, 0x04, 0x81])[from..] {
+        add(&mut bytes[at + 4..][..2], u64::from(milliseconds));
+    }
+    // The last block is a shorter one.
+    let last = find(&bytes, &[0xa3]).into_iter().rfind(|at| bytes[at + 3] == 0x81 && bytes[at + 1] & 0x40 != 0);
+    let last = last.filter(|at| bytes[at + 1..][..2] != [0x44, 0x04]).unwrap();
+    add(&mut bytes[last + 4..][..2], u64::from(milliseconds));
+    let frames = usize::from(milliseconds) * 48;
+    // How timestamps are rounded is learned from the first blocks.
+    let is_certain = frames % 256 == 0 && from > 1;
+    Gap { file, bytes, at: from * 256, frames, tolerance: if is_certain { 0 } else { 48 } }
+}
+
+/// A Matroska file whose clusters from one on come later, and that has an index. Each has one block.
+fn between_clusters(from: usize, milliseconds: u16) -> Gap {
+    let (file, mut bytes) = ("mka-flac-a.mka", fixture("mka-flac-a.mka"));
+    lengthen_matroska(&mut bytes, milliseconds);
+    let index = find(&bytes, &[0x1c, 0x53, 0xbb, 0x6b]).pop().unwrap();
+    let clusters = find(&bytes, &[0x1f, 0x43, 0xb6, 0x75]);
+    // The time of a cluster comes after its checksum.
+    let times = clusters.iter().map(|at| at + 4 + bytes[at + 4].leading_zeros() as usize + 1 + 6);
+    let points = find(&bytes[index..], &[0xbb]).into_iter().map(|at| index + at + 2).filter(|at| bytes[*at] == 0xb3);
+    for times in [times.collect::<Vec<_>>(), points.collect()] {
+        assert!(times.len() > from);
+        for at in &times[from..] {
+            assert_eq!(bytes[at + 1], 0x82, "two bytes of time");
+            add(&mut bytes[at + 2..][..2], u64::from(milliseconds));
+        }
+    }
+    let frames = usize::from(milliseconds) * 441 / 10;
+    Gap { file, bytes, at: from * 4_096, frames, tolerance: if frames % 4_096 == 0 { 0 } else { 45 } }
+}
+
+/// An MP4 file whose packet before `packet` is said to last longer. Each has so many frames.
+fn after_a_packet(file: &'static str, packet: u32, size: u32, delay: usize, frames: u32) -> Gap {
+    let mut bytes = fixture(file);
+    // How many packets there are of which length. Each box has its size before its name.
+    let at = find(&bytes, b"stts")[0];
+    let old = bytes[at - 4..][..4].iter().fold(0, |sum, byte| sum << 8 | usize::from(*byte));
+    let number = |at: usize| u32::from_be_bytes(bytes[at..][..4].try_into().unwrap());
+    let mut entries: Vec<_> = (at + 12..at + old - 4).step_by(8).map(|at| (number(at), number(at + 4))).collect();
+    assert!(entries[0].0 > packet && entries[0].1 == size);
+    let rest = (entries[0].0 - packet, size);
+    entries.splice(..1, [(packet - 1, size), (1, size + frames), rest]);
+    let numbers = [0, entries.len() as u32].into_iter().chain(entries.iter().flat_map(|entry| [entry.0, entry.1]));
+    let table: Vec<u8> = numbers.flat_map(u32::to_be_bytes).collect();
+    let more = table.len() + 8 - old;
+    bytes.splice(at + 4..at + old - 4, table);
+    for name in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stts"] {
+        let at = find(&bytes, name)[0];
+        add(&mut bytes[at - 4..][..4], more as u64);
+    }
+    // Where each of these says how long it is.
+    for (name, place) in [(b"mvhd", 20), (b"mdhd", 20), (b"tkhd", 24), (b"elst", 12)] {
+        let at = find(&bytes, name)[0];
+        add(&mut bytes[at + place..][..4], u64::from(frames));
+    }
+    Gap { file, bytes, at: (packet * size) as usize - delay, frames: frames as usize, tolerance: 0 }
+}
+
+/// An MP4 file whose fragments from one on come later.
+fn between_fragments(from: usize, at: usize, frames: usize) -> Gap {
+    let (file, mut bytes) = ("fmp4-flac.mp4", fixture("fmp4-flac.mp4"));
+    // At the end there is an index of them, which is not needed.
+    bytes.truncate(find(&bytes, b"mfra")[0] - 4);
+    for place in &find(&bytes, b"tfdt")[from..] {
+        add(&mut bytes[place + 8..][..8], frames as u64);
+    }
+    Gap { file, bytes, at, frames, tolerance: 0 }
+}
+
+/// An Ogg file whose pages from one on end later. The first frame has the number `first`.
+fn between_pages(file: &'static str, from: usize, first: usize, frames: usize) -> Gap {
+    let mut end = 0;
+    let bytes = change_pages(fixture(file), |number, page| {
+        let position: &mut [u8; 8] = (&mut page[6..14]).try_into().unwrap();
+        let old = u64::from_le_bytes(*position);
+        if number < from {
+            end = old as usize;
+        } else {
+            *position = (old + frames as u64).to_le_bytes();
+        }
+    });
+    Gap { file, bytes, at: end - first, frames, tolerance: 0 }
+}
+
+fn all() -> Vec<Gap> {
+    vec![
+        // One of a whole number of blocks, and another one.
+        in_a_cluster(9, 1_200),
+        in_a_cluster(9, 1_000),
+        in_a_cluster(1, 1_200),
+        between_clusters(4, 40_960),
+        between_clusters(4, 1_000),
+        after_a_packet("alac-a.m4a", 3, 4_096, 0, 50_000),
+        after_a_packet("aac-a.m4a", 12, 1_024, 1_024, 50_000),
+        after_a_packet("aac-a.m4a", 12, 1_024, 1_024, 4_410),
+        after_a_packet("aac-a.m4a", 1, 1_024, 1_024, 50_000),
+        between_fragments(1, 12_288, 50_000),
+        between_fragments(2, 24_576, 2_000_000),
+        between_pages("ogg-flac-a.oga", 4, 0, 50_000),
+        // Before the last one.
+        between_pages("ogg-flac-a.oga", 5, 0, 50_000),
+        between_pages("ogg-flac-long.oga", 4, 0, 50_000),
+        between_pages("opus-a.opus", 5, 312, 50_000),
+        between_pages("opus-long.opus", 4, 312, 50_000),
+        between_pages("vorbis-a.ogg", 5, 0, 50_000),
+        between_pages("vorbis-long.ogg", 4, 0, 50_000),
+    ]
+}
+
+/// Checks that seeks lead to what is heard when `bytes` are played through, and returns that.
+fn heard(bytes: &[u8], case: &str) -> Vec<f32> {
+    let mut reader = reader(bytes);
+    let all = read_all(&mut *reader).unwrap();
+    let end = all.len() / 2;
+    for (number, target) in (0..12).map(|part| end * part / 12 + part).chain([end - 1]).enumerate() {
+        // The latter is how it goes on after the output was lost.
+        let seek = if number % 2 == 0 { AudioReader::seek } else { AudioReader::resume };
+        assert_eq!(seek(&mut *reader, target as u64).unwrap() as usize, target, "{case}");
+        let rest = read_all(&mut *reader).unwrap();
+        assert_eq!(rest.len(), all.len() - 2 * target, "{case}, from {target}");
+        assert!(largest_difference(&rest, &all[2 * target..]) < 1e-5, "{case}, from {target}");
+    }
+    all
+}
+
+/// As where nothing is sent while nobody speaks.
+#[test]
+fn there_can_be_as_many_gaps_as_packets() {
+    let mut bytes = fixture("mka-s16.mka");
+    lengthen_matroska(&mut bytes, 18 * 400);
+    for (block, at) in find(&bytes, &[0xa3, 0x44, 0x04, 0x81]).into_iter().enumerate() {
+        add(&mut bytes[at + 4..][..2], block as u64 * 400);
+    }
+    let sound = read_all(&mut *reader(&fixture("mka-s16.mka"))).unwrap();
+    let heard = heard(&bytes, "400 ms after each block");
+    for block in 0..18_usize {
+        // Of the milliseconds of the first ones nobody knows yet how they are rounded.
+        let about = 2 * block * (256 + 400 * 48);
+        let at = (about.saturating_sub(96)..about + 96)
+            .step_by(2)
+            .find(|at| heard[*at..].starts_with(&sound[2 * block * 256..][..512]));
+        assert!(at.is_some(), "block {block}");
+    }
+
+    // The decoder needs several packets to settle, and there is only silence between them.
+    let gap = after_a_packet("aac-a.m4a", 12, 1_024, 1_024, 20_000);
+    let mut bytes = gap.bytes;
+    let at = find(&bytes, b"stts")[0];
+    // All but the first and the last ones take longer than they have sound.
+    bytes[at + 12..][..24].copy_from_slice(&[2, 1_024, 20, 11_024, 9, 1_024].map(u32::to_be_bytes).concat());
+    for (name, place) in [(b"mvhd", 20), (b"mdhd", 20), (b"tkhd", 24), (b"elst", 12)] {
+        let at = find(&bytes, name)[0];
+        add(&mut bytes[at + place..][..4], 180_000);
+    }
+    assert_eq!(heard_frames(&bytes, "10,000 frames after many packets"), 30_011 + 200_000);
+}
+
+fn heard_frames(bytes: &[u8], case: &str) -> usize {
+    heard(bytes, case).len() / 2
+}
+
+/// What cannot be decoded takes its time as well, if it is more than a moment.
+#[test]
+fn what_is_damaged_leaves_a_gap() {
+    let bytes = fixture("alac-a.m4a");
+    let sound = read_all(&mut *reader(&bytes)).unwrap();
+    let table = find(&bytes, b"stsz")[0] + 16;
+    let sizes = (0..8).map(|packet| u32::from_be_bytes(bytes[table + 4 * packet..][..4].try_into().unwrap()) as usize);
+    let sizes: Vec<_> = sizes.collect();
+    let start = find(&bytes, b"mdat")[0] + 4;
+    for (packets, is_gap) in [(3..5, true), (3..4, false), (0..2, true)] {
+        let mut damaged = bytes.clone();
+        let place = |packet: usize| start + sizes[..packet].iter().sum::<usize>();
+        damaged[place(packets.start)..place(packets.end)].fill(0xff);
+        let heard = if is_gap { heard(&damaged, "damaged") } else { read_all(&mut *reader(&damaged)).unwrap() };
+        let (from, to) = (2 * 4_096 * packets.start, 2 * 4_096 * packets.end);
+        let nothing = if is_gap { vec![0.0; to - from] } else { vec![] };
+        assert!(heard == [&sound[..from], &nothing, &sound[to..]].concat(), "{packets:?}: {}", heard.len() / 2);
+    }
+}
+
+/// A recording of a broadcast begins anywhere in it, with the time that went by before.
+#[test]
+fn what_was_before_the_beginning_is_no_gap() {
+    for file in ["ogg-flac-long.oga", "vorbis-long.ogg", "opus-long.opus", "ogg-flac-a.oga", "vorbis-a.ogg"] {
+        for later in [5_000_u64, 100_000_000, 1 << 40] {
+            let bytes = change_pages(fixture(file), |_, page| {
+                let position: &mut [u8; 8] = (&mut page[6..14]).try_into().unwrap();
+                let old = u64::from_le_bytes(*position);
+                *position = if old == 0 { old } else { old + later }.to_le_bytes();
+            });
+            let case = format!("{file} from {later}");
+            let length = reader(&fixture(file)).info().length;
+            assert_eq!(reader(&bytes).info().length, length, "{case}");
+            assert!(heard(&bytes, &case) == read_all(&mut *reader(&fixture(file))).unwrap(), "{case}");
+        }
+    }
+}
+
+/// Where timestamps are rather wrong than right, what there is follows each other.
+#[test]
+fn not_every_timestamp_is_believed() {
+    let sound = |file: &str| read_all(&mut *reader(&fixture(file))).unwrap();
+    // Less than a tenth of a second, which also a rough timestamp can be off by, and more than an hour.
+    for frames in [4_400, 3_601 * 44_100] {
+        let gap = after_a_packet("alac-a.m4a", 3, 4_096, 0, frames);
+        assert!(read_all(&mut *reader(&gap.bytes)).unwrap() == sound(gap.file), "{frames} frames of nothing");
+    }
+    // A time behind the end.
+    let mut bytes = in_a_cluster(9, 1_200).bytes;
+    let at = find(&bytes, &[0x44, 0x89, 0x88])[0] + 3;
+    bytes[at..][..8].copy_from_slice(&104_f64.to_be_bytes());
+    assert!(read_all(&mut *reader(&bytes)).unwrap() == sound("mka-s16.mka"), "behind the end");
+    // A single one that is wrong.
+    let mut bytes = fixture("mka-s16.mka");
+    lengthen_matroska(&mut bytes, 5_000);
+    let at = find(&bytes, &[0xa3, 0x44, 0x04, 0x81])[9];
+    add(&mut bytes[at + 4..][..2], 2_000);
+    assert!(read_all(&mut *reader(&bytes)).unwrap() == sound("mka-s16.mka"), "a single one");
+}
+
+#[test]
+fn where_there_is_nothing_it_is_silent() {
+    for gap in all() {
+        let case = format!("{} with {} frames of nothing", gap.file, gap.frames);
+        let sound = read_all(&mut *reader(&fixture(gap.file))).unwrap();
+        let mut reader = reader(&gap.bytes);
+        let heard = read_all(&mut *reader).unwrap();
+        let frames = (heard.len() - sound.len()) / 2;
+        assert!(frames.abs_diff(gap.frames) <= gap.tolerance, "{case}: {frames}");
+        let silence = vec![0.0; 2 * frames];
+        let expected = [&sound[..2 * gap.at], &silence, &sound[2 * gap.at..]].concat();
+        let worst = largest_difference(&heard, &expected);
+        assert!(worst == 0.0, "{case}: off by {worst}");
+        let end = heard.len() / 2;
+        match reader.info().length {
+            Length::Exact(length) => assert_eq!(length as usize, end, "{case}"),
+            Length::Estimated(length) => assert!(end.abs_diff(length as usize) < 4_096, "{case}: {length} and {end}"),
+            Length::Unknown => panic!("{case}"),
+        }
+
+        let (begin, after) = (gap.at, gap.at + frames);
+        let around = [begin.max(1) - 1, begin, begin + 1, begin + frames / 2, after - 1, after, after + 1, after + 700];
+        for target in around.into_iter().chain((0..8).map(|part| end * part / 8 + part)).chain([end - 1]) {
+            assert_eq!(reader.seek(target as u64).unwrap() as usize, target, "{case}");
+            let rest = read_all(&mut *reader).unwrap();
+            assert_eq!(rest.len(), heard.len() - 2 * target, "{case}, from {target}");
+            let worst = largest_difference(&rest, &heard[2 * target..]);
+            assert!(worst < 1e-5, "{case}, from {target}: off by {worst}");
+        }
+    }
+}

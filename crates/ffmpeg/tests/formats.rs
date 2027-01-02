@@ -4,7 +4,7 @@ mod common;
 
 use std::{fs, io, sync::Arc};
 
-use common::{Accuracy, BrokenOff, cleanness, fixtures, largest_difference, open, read_all};
+use common::{Accuracy, BrokenOff, change_pages, cleanness, fixtures, largest_difference, open, read_all};
 use drive_player_engine::{Length, MediaError, PcmBlock, Seeking, Speaker};
 
 /// A little more than half a step of 16 and of 8 bits.
@@ -217,24 +217,14 @@ fn a_seek_goes_to_the_right_frame_after_a_shorter_block() {
     assert!(!reader.read(&mut PcmBlock::default()).unwrap());
 }
 
-/// An Ogg file as another one, whose stream has this number.
-fn with_stream(file: &str, number: u32) -> Vec<u8> {
-    let mut bytes = fs::read(common::directory().join(file)).unwrap();
-    let mut at = 0;
-    while at < bytes.len() {
-        let segments = usize::from(bytes[at + 26]);
-        let size = 27 + segments + bytes[at + 27..][..segments].iter().map(|size| usize::from(*size)).sum::<usize>();
-        let page = &mut bytes[at..][..size];
+/// An Ogg file, whose stream has this number, and timestamps that are so much later.
+fn recording(file: &str, number: u32, later: u64) -> Vec<u8> {
+    let bytes = fs::read(common::directory().join(file)).unwrap();
+    change_pages(bytes, |_, page| {
         page[14..18].copy_from_slice(&number.to_le_bytes());
-        // The checksum is one of the page with zeros in its place.
-        page[22..26].fill(0);
-        let checksum = page.iter().fold(0_u32, |sum, byte| {
-            (0..8).fold(sum ^ u32::from(*byte) << 24, |sum, _| sum << 1 ^ if sum >> 31 == 1 { 0x04c1_1db7 } else { 0 })
-        });
-        page[22..26].copy_from_slice(&checksum.to_le_bytes());
-        at += size;
-    }
-    bytes
+        let end = u64::from_le_bytes(page[6..14].try_into().unwrap());
+        page[6..14].copy_from_slice(&if end == 0 { 0 } else { end + later }.to_le_bytes());
+    })
 }
 
 /// Complete Ogg files behind each other are one file as well. Each has timestamps of its own.
@@ -253,8 +243,9 @@ fn a_chain_of_recordings_is_one_media() {
         &["opus-long.opus", "opus-a.opus"],
         &["opus-a.opus", "opus-long.opus"],
     ] {
+        let parts = files.iter().enumerate();
         let bytes: Vec<u8> =
-            files.iter().enumerate().flat_map(|(part, file)| with_stream(file, 100 + part as u32)).collect();
+            parts.flat_map(|(part, file)| recording(file, 100 + part as u32, part as u64 * 1_000_000)).collect();
         let readable = bytes.len() as u64;
         let mut reader = open(Arc::new(BrokenOff { bytes, readable })).unwrap();
         assert_eq!(reader.info().length, Length::Unknown, "{files:?}: nobody has added them up");

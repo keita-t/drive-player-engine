@@ -223,6 +223,10 @@ pub(crate) struct Input {
     stream: usize,
     /// Whether it is several recordings, one after the other, each with timestamps of its own.
     is_chained: bool,
+    /// Where the page is that the last packet of an Ogg file was on, as long as FFmpeg fills in the time of the others on it.
+    page: Option<i64>,
+    /// When the first page with sound ends in an Ogg file, and how many packets end on it.
+    first_page: Option<(i64, usize)>,
     /// The timestamp of the stream's first packet, once it was read.
     beginning: Option<i64>,
     /// How that packet begins, and how long it is.
@@ -291,6 +295,8 @@ impl Input {
                 cursor,
                 stream: 0,
                 is_chained: false,
+                page: None,
+                first_page: None,
                 beginning: None,
                 first: [0; 4],
                 duration: 0,
@@ -317,7 +323,8 @@ impl Input {
                 // rounds off.
                 (*input.context).flags |= AVFMT_FLAG_NOFILLIN;
             }
-            if input.container() == "ogg" {
+            if input.is_ogg() {
+                input.page = Some(-1);
                 // FFmpeg has just read both ends, and so this reads nothing more.
                 let beginning = input.look_at(0..size.min(READ_SIZE as u64))?;
                 let end = input.look_at(size.saturating_sub(ogg::LARGEST_PAGE)..size)?;
@@ -377,6 +384,10 @@ impl Input {
 
     pub fn is_matroska(&self) -> bool {
         self.container().starts_with("matroska")
+    }
+
+    pub fn is_ogg(&self) -> bool {
+        self.container() == "ogg"
     }
 
     /// Whether it is several recordings, one after the other. Then a seek goes back to the beginning, from where everything up to
@@ -511,6 +522,14 @@ impl Input {
                             // SAFETY: as in `size`.
                             unsafe { (*self.cursor).opening.is_over = true };
                         }
+                        if let Some(page) = &mut self.page {
+                            // SAFETY: as above.
+                            let packet = unsafe { &mut *packet };
+                            // What the page states is the time of the first packet on it.
+                            if std::mem::replace(page, packet.pos) == packet.pos {
+                                (packet.pts, packet.dts) = (AV_NOPTS_VALUE, AV_NOPTS_VALUE);
+                            }
+                        }
                         if let Some(estimate) = self.estimate.filter(|_| self.is_within_estimate) {
                             // SAFETY: as above.
                             let packet = unsafe { &mut *packet };
@@ -531,6 +550,9 @@ impl Input {
     /// Finds out from the `first` packet, and what is close to it, how others can be found if FFmpeg has no way to do that.
     fn look_around(&mut self, first: &AVPacket) -> Result<(), MediaError> {
         self.steady = Steady::measure(self, first)?;
+        if let (true, Ok(place)) = (self.is_ogg(), u64::try_from(first.pos)) {
+            self.first_page = ogg::end_of_page(&self.look_at(place..place + ogg::LARGEST_HEADER)?);
+        }
         let states_length = self.format().duration_estimation_method == AVFMT_DURATION_FROM_STREAM;
         let (Ok(place), false) = (u64::try_from(first.pos), first.data.is_null()) else { return Ok(()) };
         if self.is_steady() || self.container() != "mp3" || !states_length || first.size < 4 || first.duration <= 0 {
@@ -543,6 +565,11 @@ impl Input {
         let (start, bytes) = self.kept_before(place, LONGEST_TAG);
         self.contents = Contents::find(&bytes, start).filter(|contents| contents.is_within(self.size()));
         Ok(())
+    }
+
+    /// The timestamp at which the first page with sound ends in an Ogg file, and how many packets end on it.
+    pub fn first_page(&self) -> Option<(i64, usize)> {
+        self.first_page
     }
 
     /// How far off an [estimated](Self::seek_near) place can be at most, if there are any.
@@ -644,9 +671,9 @@ impl Input {
             *self = Self::open(bytes, size)?;
             return Ok(());
         }
-        if self.container() == "ogg" {
+        if self.page.take().is_some() {
             // Only some packets of a page state their time. FFmpeg fills in the others, and after a seek it may begin with the
-            // time of one and the bytes of another.
+            // time of one and the bytes of another. It has to do that before, as it reads more to open a media otherwise.
             // SAFETY: the context is open, and this only changes what it does to packets from now on.
             unsafe { (*self.context).flags |= AVFMT_FLAG_NOFILLIN };
         }

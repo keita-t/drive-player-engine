@@ -1,5 +1,7 @@
 //! The audio of a media as the engine reads it: frames with numbers.
 
+mod gaps;
+
 use std::{
     collections::VecDeque,
     sync::{Arc, Once},
@@ -10,6 +12,7 @@ use drive_player_engine::{
 };
 use ffmpeg_sys::*;
 
+use self::gaps::{SILENT_BLOCK, Silence};
 use crate::{
     decoder::Decoder,
     input::Input,
@@ -44,9 +47,19 @@ struct FfmpegReader {
     preroll: i64,
     /// Decoded, and not handed out yet.
     ahead: VecDeque<PcmBlock>,
-    /// What comes after that, with its timestamp, if it had to be decoded to see whether there is more.
-    following: Option<(PcmBlock, i64)>,
-    /// The number of the frame after all that was decoded, once a timestamp has told.
+    /// What comes after that, as the decoder gave it, each with its timestamp. What is between two blocks is seen from the later
+    /// one.
+    following: VecDeque<(PcmBlock, i64)>,
+    /// A block whose memory is used again.
+    spare: PcmBlock,
+    /// What comes before the first one of these.
+    silence: Option<Silence>,
+    /// How many frames of silence there were since the last seek, and how many of sound from where it led up to its target.
+    silent: i64,
+    settled: i64,
+    /// The number of the next frame after `ahead`, by counting from where the last seek led, if that is known.
+    counted: Option<i64>,
+    /// The number of the same frame, by the last timestamp.
     end: Option<i64>,
     /// The number of the frame after the last packet, if the media says how many there are, and how many frames before that are
     /// only there to fill it up.
@@ -105,12 +118,31 @@ impl FfmpegReader {
             Length::Exact(length) => (last, (last - length as i64).max(0)),
             _ => (last, 0),
         });
-        let following = (!block.samples.is_empty()).then_some((block, timestamp));
-        let (ahead, end, held_back) = (VecDeque::new(), None, None);
-        let mut reader = Self { input, decoder, info, numbering, preroll, ahead, following, end, last, held_back };
+        let mut reader = Self {
+            input,
+            decoder,
+            info,
+            numbering,
+            preroll,
+            ahead: VecDeque::new(),
+            following: VecDeque::new(),
+            spare: PcmBlock::default(),
+            silence: None,
+            silent: 0,
+            settled: 0,
+            // There can be a gap even before the first sound.
+            counted: Some(-delay.max(0)),
+            end: Some(-delay.max(0)),
+            last,
+            held_back: None,
+        };
+        if !block.samples.is_empty() {
+            reader.following.push_back((block, timestamp));
+        }
         if reader.numbering.is_rounded() {
             reader.measure_blocks(-delay)?;
         }
+        reader.find_beginning(-delay)?;
         reader.pass_over(delay)?;
         Ok(reader)
     }
@@ -119,11 +151,16 @@ impl FfmpegReader {
     fn measure_blocks(&mut self, first: i64) -> Result<(), MediaError> {
         // An encoder's delay may have been cut off the first one. It is then shorter, and its timestamp was rounded again.
         let Some((timestamp, frames)) = self.look_ahead()? else { return Ok(()) };
-        self.numbering.begin_learning(timestamp, first + frames);
+        // Or there is silence before it.
+        self.numbering.begin_learning(timestamp, first.min(0) + frames);
         let (mut step, mut run) = (0, Run::default());
         while run.frames < self.numbering.enough()
             && let Some((timestamp, frames)) = self.look_ahead()?
         {
+            if self.silent > 0 {
+                // The blocks do not follow each other, and say nothing about others.
+                break;
+            }
             if run.frames == 0 {
                 // Those of Vorbis are of two sizes, the smaller one of no less than 256 with the usual encoders. What comes out
                 // of a block is a quarter of it and a quarter of the one before.
@@ -154,7 +191,16 @@ impl FfmpegReader {
     /// Lets the next `count` frames go, and says how many of them there were not.
     fn pass_over(&mut self, mut count: i64) -> Result<i64, MediaError> {
         let mut block = PcmBlock::default();
-        while count > 0 && self.read(&mut block)? {
+        while count > 0 {
+            if self.ahead.is_empty()
+                && let Some(silence) = &self.silence
+            {
+                count -= self.fall_silent(count.min(silence.frames));
+                continue;
+            }
+            if !self.read(&mut block)? {
+                break;
+            }
             let frames = self.frames(&block);
             if frames > count {
                 block.samples.drain(..count as usize * self.info.speakers.len());
@@ -168,30 +214,43 @@ impl FfmpegReader {
 
     /// Decodes the next frames into `block`, and returns their timestamp; `None` at the end.
     fn decode(&mut self, block: &mut PcmBlock) -> Result<Option<i64>, MediaError> {
-        let timestamp = match self.following.take() {
-            Some((following, timestamp)) => {
-                *block = following;
-                timestamp
+        if self.silence.is_none() {
+            if self.following.is_empty() && !self.look_further()? {
+                return Ok(None);
             }
-            None => match self.decode_block(block)? {
-                Some(timestamp) => timestamp,
-                None => return Ok(None),
-            },
-        };
+            self.silence = self.silence_before_next()?;
+        }
+        if let Some(Silence { frames, timestamp }) = self.silence {
+            let frames = self.fall_silent(frames.min(SILENT_BLOCK));
+            block.samples.clear();
+            block.samples.resize(frames as usize * self.info.speakers.len(), 0.0);
+            return Ok(Some(timestamp));
+        }
+
+        let Some((mut next, timestamp)) = self.following.pop_front() else { return Ok(None) };
+        std::mem::swap(block, &mut next);
+        self.spare = next;
         let frames = self.frames(block);
         let end = self.numbering.frame_at(timestamp).or(self.end).map(|first| first + frames);
         self.end = end;
+        self.counted = self.counted.map(|first| first + frames);
         if self.held_back.is_none()
             && let Some(padding) = end.map(|end| self.padding(end - frames, end)).filter(|padding| *padding > 0)
+            // If there is more, the stated length is wrong, and what is there is heard.
+            && self.following.is_empty()
+            && !self.look_further()?
         {
-            let mut following = PcmBlock::default();
-            match self.decode_block(&mut following)? {
-                // The stated length is wrong, and what is there is heard.
-                Some(timestamp) => self.following = Some((following, timestamp)),
-                None => block.samples.truncate((frames - padding) as usize * self.info.speakers.len()),
-            }
+            block.samples.truncate((frames - padding) as usize * self.info.speakers.len());
         }
         Ok(Some(timestamp))
+    }
+
+    /// Decodes another block to see what follows, and says whether there is one.
+    fn look_further(&mut self) -> Result<bool, MediaError> {
+        let mut block = std::mem::take(&mut self.spare);
+        let timestamp = self.decode_block(&mut block)?;
+        self.following.extend(timestamp.map(|timestamp| (block, timestamp)));
+        Ok(timestamp.is_some())
     }
 
     /// How many frames are only there to fill up the block from the frame `first` to before `end`, should it be the last.
@@ -253,8 +312,10 @@ impl FfmpegReader {
     /// say where it is.
     fn land(&mut self, from: i64, target: u64, way: Way) -> Result<Option<Landing>, MediaError> {
         self.ahead.clear();
-        self.following = None;
-        self.end = None;
+        self.following.clear();
+        (self.silence, self.silent) = (None, 0);
+        // As when the media was opened: what begins later than it should has a gap before it.
+        (self.counted, self.end) = if from <= 0 { (Some(0), Some(0)) } else { (None, None) };
         let timestamp = self.numbering.timestamp_of(from);
         let is_estimated = match way {
             Way::Seek => self.input.seek(timestamp).map(|()| false)?,
@@ -286,9 +347,11 @@ impl FfmpegReader {
                 Beginning::Unknown => break None,
             }
         };
+        self.counted = first.map(|first| first + self.ahead.iter().map(|block| self.frames(block)).sum::<i64>());
         let frame = match first {
             Some(first) if first <= target as i64 => {
                 let missing = self.pass_over(target as i64 - first)?;
+                self.settled = target as i64 - first - self.silent;
                 // An estimate can lead so close to the end of a short media that it seems to end before it begins.
                 Some(target.saturating_sub(missing as u64))
             }
@@ -320,9 +383,18 @@ impl FfmpegReader {
         // Not every demuxer finds every place: FFmpeg's for FLAC gives up within the last blocks of a file, where it
         // has nothing to compare with. Any earlier place will do as well, and only costs the decoding up to the target.
         let mut outcome = Ok(frame);
-        for back in [0, second, 10 * second, frame as i64] {
+        let mut earlier = VecDeque::from([0, second, 10 * second, frame as i64]);
+        while let Some(back) = earlier.pop_front() {
             match self.land(from - back, frame, way) {
-                Ok(Some(landing)) => return Ok(landing.frame),
+                Ok(Some(landing)) => {
+                    // Silence on the way does not help the decoder to settle. And where there is a gap, a demuxer may have gone to
+                    // behind it.
+                    let short = self.preroll - self.settled;
+                    if from <= back || short <= 0 || self.silent == 0 && !self.is_gap(short) {
+                        return Ok(landing.frame);
+                    }
+                    earlier.push_front((back + short).max(2 * back).max(self.silent));
+                }
                 // Going on from there is better than nothing.
                 Ok(None) => outcome = Ok(frame),
                 Err(error @ MediaError::Io(_)) => return Err(error),
@@ -395,11 +467,12 @@ fn length(input: &Input, numbering: &Numbering, sample_rate: u32) -> Length {
             .map_or(Length::Unknown, |seconds| Length::Estimated((seconds * f64::from(sample_rate)).round() as u64));
     }
     let mut frames = numbering.frames_in(stream.duration);
-    // For Opus in Ogg, FFmpeg counts the encoder's delay in, unlike for anything else.
-    if input.container() == "ogg" && input.codec() == "opus" {
+    // For Opus in Ogg, FFmpeg counts the encoder's delay in, unlike for anything else, and all that was before the media begins.
+    if input.is_ogg() && input.codec() == "opus" {
         // SAFETY: an open stream has codec parameters.
         let delay = unsafe { (*stream.codecpar).initial_padding };
-        frames = frames.saturating_sub(u64::try_from(delay).unwrap_or(0));
+        let before = numbering.frames_in(stream.start_time.max(0));
+        frames = frames.saturating_sub(u64::try_from(delay).unwrap_or(0) + before);
     }
     if is_from_size || numbering.is_rounded() { Length::Estimated(frames) } else { Length::Exact(frames) }
 }

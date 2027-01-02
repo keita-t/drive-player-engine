@@ -2,7 +2,7 @@
 //!
 //! A media is the samples that follow each other. Its timestamps are notes about them, some of which are rounded (Matroska
 //! keeps milliseconds) and some wrong. So frames are counted, and a timestamp is asked only where there is nothing to count
-//! from: at the beginning and after a seek. Where a media is damaged, what can be read follows what was.
+//! from: at the beginning, after a seek, and where time went by without any sound.
 //!
 //! A timestamp that is rounded to more than a frame does not say which one it means, and short blocks can even share one. But
 //! all timestamps of a media are rounded in the same way, and so none is off by a whole unit more than another. How far those
@@ -165,6 +165,11 @@ impl Numbering {
     /// How many frames are enough to look at, if the timestamps do not show all there is before.
     pub fn enough(&self) -> i64 {
         2 * i64::from(self.frames.den)
+    }
+
+    /// Has what was the frame `first` be frame 0.
+    pub fn begin_at(&mut self, first: i64) {
+        self.origin = self.timestamp_of(first);
     }
 
     /// The time of frame 0, in seconds.

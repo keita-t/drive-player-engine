@@ -7,6 +7,17 @@
 /// The size of the largest page: a header with 255 segments, each of 255 bytes. Within as many bytes another page begins.
 pub(crate) const LARGEST_PAGE: u64 = 27 + 255 + 255 * 255;
 
+/// The size of the largest header.
+pub(crate) const LARGEST_HEADER: u64 = 27 + 255;
+
+/// Where the page with this `header` ends, by the count of the codec, and how many packets end on it.
+pub(crate) fn end_of_page(header: &[u8]) -> Option<(i64, usize)> {
+    let segments = header.get(27..)?.get(..usize::from(header[26]))?;
+    // Each segment but the last one of a packet is of the largest size.
+    let packets = segments.iter().filter(|size| **size < 255).count();
+    Some((i64::from_le_bytes(header[6..14].try_into().ok()?), packets)).filter(|(_, packets)| *packets > 0)
+}
+
 /// What the header of a page says.
 struct Page {
     /// Whether it is the first one of its stream.
@@ -55,6 +66,20 @@ mod tests {
             assert!(is_chained(&chained, &chained));
             assert!(is_chained(&chained, &chained[chained.len() - 500..]));
         }
+    }
+
+    #[test]
+    fn a_header_says_where_the_page_ends() {
+        let mut header = page(7, false)[..27].to_vec();
+        header[6..14].copy_from_slice(&5_000_i64.to_le_bytes());
+        header[26] = 5;
+        assert_eq!(end_of_page(&header), None, "there is more of it");
+        // Two packets, and the beginning of another one.
+        header.extend([255, 10, 0, 255, 255, 1, 2, 3]);
+        assert_eq!(end_of_page(&header), Some((5_000, 2)));
+        header[26] = 1;
+        assert_eq!(end_of_page(&header), None);
+        assert_eq!(end_of_page(&[]), None);
     }
 
     #[test]
